@@ -31,7 +31,7 @@ GEO_WIKI_URL = f"{BASE_WIKI_URL}/wiki/Geologic_time_scale"
 # [1] ГЛОБАЛЬНЫЙ РЕЖИМ ИССЛЕДОВАНИЯ (THE MASTER SWITCH)
 # Выберите группу животных, с которой хотите работать. 
 # Это влияет на выбор ссылок, имена таблиц в БД и структуру папок.
-RESEARCH_MODE = "elephants"
+RESEARCH_MODE = "dinosaurs"
 
 
 # [2] НАСТРОЙКИ ИСТОЧНИКОВ (SOURCE MAPPING: CLADE TREE CRAWLER)
@@ -128,7 +128,7 @@ CREATE_CUSTOM_LIST_DIR = True
 # [5] ПРОИЗВОДИТЕЛЬНОСТЬ (PERFORMANCE)
 # USE_PARALLEL: Использовать многопоточность для ускорения парсинга (ThreadPool).
 # MAX_WORKERS: Количество одновременных потоков. Рекомендуется 20.
-USE_PARALLEL = False
+USE_PARALLEL = True
 MAX_WORKERS = 20
 
 

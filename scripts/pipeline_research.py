@@ -37,7 +37,7 @@ logging.info(f"Active Research Layer: [{current_layer.upper()}]")
 SCRIPTS_DIR = os.path.join(BASE_DIR, "research")
 
 PIPELINE = [
-    "fetch_genera_list.py",        # 1. Список родов
+    "fetch_taxa_list.py",          # 1. Список видов
     "fetch_geochronology.py",      # 2. Шкала ICS
     "parse_wiki_details.py",       # 3. Парсинг Википедии
     "sync_geostages.py",           # 5. Синхронизация времени

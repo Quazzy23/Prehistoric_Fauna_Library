@@ -354,6 +354,9 @@ class TaxonomyEngine:
                     if recording:
                         if "genus" in taxon_type or clean_name.lower() == genus_name.lower():
                             break
+                        # [!] Игнорируем incertae sedis — это не таксономический ранг
+                        if "incertae" in clean_name.lower():
+                            continue
                         lineage.append(clean_name)
 
                 if recording:
@@ -502,46 +505,52 @@ class SpeciesDetailsExtractor:
 
     def extract_author_and_year(self, metadata_element, current_genus=None, current_species=None):
         r"""
-        Автор и год:
-        Год — это просто любые 4 цифры подряд (\b\d{4}\b).
-        Автор — это весь текст строго до года.
+        Извлекает ПЕРВООПИСАТЕЛЯ (приоритет цитированию в скобках с годом).
+        Год — 4 цифры (поддерживает суффиксы 1998a, 1998b).
         """
         if not metadata_element:
             return MISSING_VAL, MISSING_VAL
 
         raw_text = metadata_element.get_text(" ", strip=True) if hasattr(metadata_element, 'get_text') else str(metadata_element)
         
-        # Удаляем сноски [1], [2], [MSW3]
+        # 1. Удаляем сноски [1], [2], [MSW3] и пометки [originally ...]
         text = re.sub(r'\[.*?\]', '', raw_text)
-
-        # Удаляем пометки [originally ...] и статусы
         text = re.sub(r'\[\s*originally.*?\s*\]', '', text, flags=re.IGNORECASE)
-        text = re.sub(r'\(\s*(?:originally|vide|preoccupied|conserved name|rejected name).*?\)', '', text, flags=re.IGNORECASE)
         text = re.sub(r'\(?\s*nomen\s+(?:dubium|nudum|protectum|oblitum)\s*\)?', '', text, flags=re.IGNORECASE)
 
-        # Если был emend — берем автора после emend
-        if 'emend' in text.lower():
-            text = re.split(r'emend\.?', text, flags=re.IGNORECASE)[-1]
+        # 2. Ищем блоки в круглых скобках (...)
+        paren_blocks = re.findall(r'\(([^()]*)\)', text)
+        # Выбираем скобку, в которой реально есть 4-значный год (например, (Parks, 1926) или (Galton, 1975))
+        paren_with_year = [p for p in paren_blocks if re.search(r'\b\d{4}[a-z]?\b', p)]
 
-        # Ищем любые 4 цифры года
-        years = re.findall(r'\b\d{4}\b', text)
+        if paren_with_year:
+            # Берем первоописателя из скобок! Всё остальное (рекомбинатора) игнорируем
+            target_text = paren_with_year[0]
+        else:
+            # Если в скобках года не было (например, "(conserved name)"), вырезаем эти пустые скобки
+            target_text = re.sub(r'\([^()]*\)', '', text)
+
+        # 3. Если есть emend (ревизия) — для первоописателя берем всё ДО emend
+        if 'emend' in target_text.lower():
+            target_text = re.split(r'\bemend\.?', target_text, flags=re.IGNORECASE)[0]
+
+        # 4. Ищем 4 цифры года (включая 1998a / 1998b)
+        years = re.findall(r'\b(\d{4})[a-z]?\b', target_text)
         if not years:
-            # Если 4 цифр нет — весь текст считаем автором (без года)
-            clean_auth = clean_text(text)
+            clean_auth = clean_text(target_text)
             return (clean_auth if len(clean_auth) > 1 else MISSING_VAL), MISSING_VAL
 
-        year = years[-1]
+        year = years[0]
         
-        # Автор — это строка строго до года
-        author_raw = text.split(year)[0].strip(" ,;()—–-")
+        # 5. Автор — всё, что написано строго ДО найденного года
+        author_raw = re.split(r'\b' + re.escape(year) + r'[a-z]?\b', target_text, maxsplit=1)[0].strip(" ,;()—–-")
         
-        # Убираем имя рода/вида, если они попали перед автором
         if current_genus:
             author_raw = re.sub(r'\b' + re.escape(current_genus) + r'\b', '', author_raw, flags=re.IGNORECASE)
         if current_species:
             author_raw = re.sub(r'\b' + re.escape(current_species) + r'\b', '', author_raw, flags=re.IGNORECASE)
 
-        author_clean = re.sub(r'[†\?\"“”\[\]]', '', author_raw).strip(" ,:;—–-")
+        author_clean = re.sub(r'[†\?\"“”\[\]\(\)]', '', author_raw).strip(" ,:;—–-")
         
         # Нормализуем et al. (всегда с точкой)
         author_clean = re.sub(r'\bet\s+al\b\.?', 'et al.', author_clean, flags=re.IGNORECASE)
@@ -893,15 +902,19 @@ def process_single_taxon(taxon_name, page_url, initial_status, session, all_resu
                 if '†' in val_td.get_text():
                     genus_is_extant = False
 
-                # Кладу берем из строки перед Genus
-                if i > 0:
-                    prev_tds = rows[i-1].find_all(['td', 'th'])
+                # Ищем настоящую кладу над строкой Genus, перешагивая через incertae sedis
+                for prev_idx in range(i - 1, -1, -1):
+                    prev_tds = rows[prev_idx].find_all(['td', 'th'])
                     if len(prev_tds) >= 2:
                         c_prev = copy.copy(prev_tds[1])
                         for sm in c_prev.find_all(['small', 'div', 'span', 'sup']): sm.decompose()
-                        clade_cand = clean_text(c_prev.get_text(strip=True)).split()[0]
+                        raw_clade_text = clean_text(c_prev.get_text(strip=True))
+                        if not raw_clade_text or "incertae" in raw_clade_text.lower():
+                            continue
+                        clade_cand = raw_clade_text.split()[0]
                         if clade_cand:
                             clade = clade_cand
+                            break
 
     # 4. Извлечение геологии через класс TemporalRangeExtractor
     age, stage = geo_extractor.extract(infobox)
@@ -965,37 +978,17 @@ def process_single_taxon(taxon_name, page_url, initial_status, session, all_resu
                 elif len(words) == 1:
                     sp_epithet = words[0].lower()
 
-            # 3. Автор и Год: строго из тега с мелким шрифтом (<div style="font-size: 85%;"> или <small>)
-            meta_tag = binomial_td.find(['small', 'div', 'span'])
-            # Убеждаемся, что мы не взяли сам тег названия
-            if meta_tag and meta_tag != name_tag and not meta_tag.find(class_='binomial'):
-                meta_text = meta_tag.get_text(" ", strip=True)
-            else:
-                # Берем текст ячейки без названия вида
-                td_copy = copy.copy(binomial_td)
-                if name_tag:
-                    for n in td_copy.find_all(['i', 'em', 'span']): n.decompose()
-                meta_text = td_copy.get_text(" ", strip=True)
+            # 3. Автор и Год: ищем тег мелкого шрифта (<small> или style="font-size: ...")
+            meta_tag = binomial_td.find(
+                lambda t: t.name == 'small' or (t.name in ['div', 'span'] and 'font-size' in str(t.get('style', '')).lower())
+            )
+            if not meta_tag:
+                # Если явного тега мелкого шрифта нет, вырезаем само биноминальное имя из копии ячейки
+                meta_tag = copy.copy(binomial_td)
+                for b in meta_tag.find_all(class_='binomial'):
+                    b.decompose()
 
-            # Чистим сноски [1], [2]
-            meta_text = re.sub(r'\[.*?\]', '', meta_text)
-
-            # Ищем любые 4 цифры года
-            found_years = re.findall(r'\b\d{4}\b', meta_text)
-            if found_years:
-                sp_year = found_years[-1]
-                # Автор — это строка строго до года
-                raw_auth = meta_text.split(sp_year)[0].strip(" ,;()—–-")
-                # Убираем случайные остатки рода/вида
-                raw_auth = re.sub(r'\b' + re.escape(sp_genus) + r'\b', '', raw_auth, flags=re.IGNORECASE)
-                raw_auth = re.sub(r'\b' + re.escape(sp_epithet) + r'\b', '', raw_auth, flags=re.IGNORECASE)
-                sp_author = re.sub(r'[†\?\"“”\[\]]', '', raw_auth).strip(" ,:;—–-")
-                # Нормализуем et al. (всегда с точкой)
-                sp_author = re.sub(r'\bet\s+al\b\.?', 'et al.', sp_author, flags=re.IGNORECASE)
-                if sp_author.lower().endswith("et al"):
-                    sp_author += "."
-                if not sp_author:
-                    sp_author = MISSING_VAL
+            sp_author, sp_year = species_extractor.extract_author_and_year(meta_tag, sp_genus, sp_epithet)
 
             sp_status = species_extractor.determine_status(binomial_td.get_text())
 
