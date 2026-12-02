@@ -22,7 +22,7 @@ import local_settings
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
 DATA_ROOT = os.path.join(BASE_DIR, config.TABLES_DIR)
-INPUT_CSV = os.path.join(DATA_ROOT, "genera_list.csv")
+INPUT_CSV = os.path.join(DATA_ROOT, "target_pages.csv")
 OUTPUT_FILE = os.path.join(DATA_ROOT, "raw_fauna.csv")
 CLASSIFICATION_FILE = os.path.join(DATA_ROOT, "taxonomic_tree.csv")
 GEO_REF_CSV = os.path.join(DATA_ROOT, "geochronology_ref.csv")
@@ -52,7 +52,7 @@ logging.basicConfig(
 )
 
 BASE_WIKI_URL = config.BASE_WIKI_URL
-USER_EMAIL = getattr(local_settings, 'USER_EMAIL', 'researcher@pfl-project.org')
+USER_EMAIL = local_settings.USER_EMAIL
 HEADERS = {'User-Agent': f'PrehistoricFaunaLibrary/2.0 (mailto:{USER_EMAIL})'}
 
 USE_PARALLEL = config.USE_PARALLEL
@@ -983,10 +983,11 @@ def process_single_taxon(taxon_name, page_url, initial_status, session, all_resu
                 lambda t: t.name == 'small' or (t.name in ['div', 'span'] and 'font-size' in str(t.get('style', '')).lower())
             )
             if not meta_tag:
-                # Если явного тега мелкого шрифта нет, вырезаем само биноминальное имя из копии ячейки
                 meta_tag = copy.copy(binomial_td)
                 for b in meta_tag.find_all(class_='binomial'):
                     b.decompose()
+                for it in meta_tag.find_all(['i', 'em']):
+                    it.decompose()
 
             sp_author, sp_year = species_extractor.extract_author_and_year(meta_tag, sp_genus, sp_epithet)
 
@@ -1029,7 +1030,7 @@ def process_single_taxon(taxon_name, page_url, initial_status, session, all_resu
 
 def load_target_pages():
     """Загружает список целевых страниц (родов и видов) из target_pages.csv."""
-    target_path = CUSTOM_LIST_PATH if config.USE_CUSTOM_LIST else os.path.join(DATA_ROOT, "target_pages.csv")
+    target_path = CUSTOM_LIST_PATH if config.USE_CUSTOM_LIST else INPUT_CSV
     
     if not os.path.exists(target_path):
         logging.error(f"Target pages file not found: {target_path}")
@@ -1041,7 +1042,7 @@ def load_target_pages():
             with open(target_path, 'r', encoding='utf-8') as f:
                 for line in f:
                     if line.strip():
-                        pages_info.append({'name': line.strip(), 'url': f"{config.BASE_WIKI_URL}{line.strip()}", 'status': MISSING_VAL})
+                        pages_info.append({'name': line.strip(), 'url': f"{config.BASE_WIKI_URL}/wiki/{line.strip()}", 'status': MISSING_VAL})
         else:
             with open(target_path, 'r', encoding='utf-8-sig') as f:
                 reader = csv.DictReader(f, delimiter=';')

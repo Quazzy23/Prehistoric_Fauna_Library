@@ -77,7 +77,7 @@ def build_database():
                 raw_species = list(csv.DictReader(f, delimiter=';'))
                 data_species = sorted(raw_species, key=lambda x: (
                     x['genus'].lower(),
-                    0 if x.get('is_type') == 'True' else 1,
+                    0 if str(x.get('is_type', '')).lower() == 'true' else 1,
                     int(x['year']) if x.get('year') and str(x['year']).isdigit() else 9999,
                     x['species'].lower()
                 ))
@@ -128,7 +128,7 @@ def build_database():
         cursor.execute(f"""
             CREATE TABLE [{config.TABLE_SPECIES}] (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                genus TEXT, species TEXT, is_type BOOLEAN, is_extant BOOLEAN, status TEXT,
+                genus TEXT, species TEXT, is_type BOOLEAN, is_extant TEXT, status TEXT,
                 clade TEXT, stage TEXT, age_ma TEXT, author TEXT, year INTEGER
             )""")
 
@@ -211,7 +211,7 @@ def build_database():
     try:
         for row in data_species:
             is_type_val = row.get('is_type', 'False')
-            is_extant_val = row.get('is_extant', 'False') 
+            is_extant_val = row.get('is_extant', 'extinct')
             
             raw_y = row.get('year', '')
             clean_year = re.sub(r'\D', '', raw_y) if raw_y else None

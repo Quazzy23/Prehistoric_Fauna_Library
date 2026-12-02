@@ -11,15 +11,27 @@ BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.append(os.path.join(BASE_DIR, "scripts"))
 import config
 
-# --- ПУТИ ---
-STORAGE_DIR = os.path.join(BASE_DIR, config.STORAGE_BASE_NAME)
+# --- ПУТИ БЕРУТСЯ СТРОГО И ИСКЛЮЧИТЕЛЬНО ИЗ CONFIG.PY ---
+EXPORT_DIR = os.path.join(BASE_DIR, config.PRODUCTION_EXPORT_DIR)
+SANDBOX_DIR = os.path.join(BASE_DIR, config.SANDBOX_EXPORT_DIR)
+
 DB_DIR = os.path.join(BASE_DIR, "database")
 DB_FILE = os.path.join(DB_DIR, config.DB_NAME)
+SANDBOX_DB_FILE = os.path.join(BASE_DIR, "sandbox", "database", config.SANDBOX_DB_NAME)
+
 MODELS_ROOT = os.path.join(BASE_DIR, "models")
 LOGS_DIR = config.LOGS_DIR
 
+HISTORY_FILES = [
+    os.path.join(BASE_DIR, config.HISTORY_FILE),
+    os.path.join(BASE_DIR, "sandbox_history.txt")
+]
+
+# ==============================================================================
+# ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ПРОВЕРКИ И УДАЛЕНИЯ
+# ==============================================================================
+
 def is_junction(path):
-    """Проверяет, является ли путь Junction (через атрибуты Windows)."""
     if not os.path.exists(path): 
         return False
     try:
@@ -28,24 +40,16 @@ def is_junction(path):
         return False
 
 def get_rel_path(path):
-    """
-    Возвращает путь в Windows-стиле относительно корня.
-    Если путь на другом диске (C:\ vs D:\), возвращает аккуратный абсолютный путь.
-    """
     try:
         return os.path.relpath(path, BASE_DIR).replace('/', '\\')
     except ValueError:
-        # Защита от сбоя при путях на разных дисках в Windows
         return os.path.abspath(path).replace('/', '\\')
 
 def silent_delete(path):
-    """Удаляет объект и выводит статус: удалено или уже пусто."""
     rel = get_rel_path(path)
     if not os.path.exists(path):
-        print(f"already empty: {rel}")
         return False
     try:
-        # Если это Junction-ссылка - не удаляем через rmtree (защита диска E)
         if is_junction(path):
             return False 
         
@@ -60,19 +64,9 @@ def silent_delete(path):
         return False
 
 def clean_logs():
-    """
-    Безопасно очищает все .log файлы в AppData.
-    Саму папку сохраняем, чтобы не ломать вкладку воркспейса VS Code.
-    """
     if not os.path.exists(LOGS_DIR):
-        print(f"already empty: logs\\")
         return
-
     log_files = [f for f in os.listdir(LOGS_DIR) if f.endswith('.log')]
-    if not log_files:
-        print(f"already empty: logs\\")
-        return
-
     for f in log_files:
         p = os.path.join(LOGS_DIR, f)
         try:
@@ -81,163 +75,290 @@ def clean_logs():
         except Exception as e:
             print(f"error: logs\\{f} ({e})")
 
-def smart_models_wipe(target_mode='all'):
-    """Очистка моделей на диске E с сохранением Junction-ссылки."""
-    print()
-    if not os.path.exists(MODELS_ROOT):
-        print(f"already empty: models")
-        return
-
-    if target_mode == 'all':
-        items = os.listdir(MODELS_ROOT)
-        if items:
-            for item in items:
-                silent_delete(os.path.join(MODELS_ROOT, item))
-        else:
-            print("already empty: models contents")
-        
-        if is_junction(MODELS_ROOT):
-            print(f"keeped: models (Directory Junction preserved)")
-        else:
-            silent_delete(MODELS_ROOT)
-            
-    else:
-        mode_path = os.path.join(MODELS_ROOT, target_mode)
-        silent_delete(mode_path)
-
-        if os.path.exists(MODELS_ROOT) and not os.listdir(MODELS_ROOT):
-            if is_junction(MODELS_ROOT):
-                print(f"keeped: models (Directory Junction preserved)")
-            else:
-                silent_delete(MODELS_ROOT)
-
-def clean_db_tables(target_mode):
-    """Удаляет таблицы режима из базы данных."""
-    if not os.path.exists(DB_FILE):
-        print(f"already empty: database\\")
+def clean_db_tables(target_mode, db_path):
+    if not os.path.exists(db_path):
         return
 
     try:
-        conn = sqlite3.connect(DB_FILE)
+        conn = sqlite3.connect(db_path)
         cursor = conn.cursor()
-        
         target_tables = [target_mode, f"{target_mode}_taxonomy"]
         
         for t_name in target_tables:
             cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name=?", (t_name,))
             if cursor.fetchone():
                 cursor.execute(f"DROP TABLE IF EXISTS [{t_name}]")
-                print(f"removed: DB table '{t_name}'")
-            else:
-                print(f"already empty: DB table '{t_name}'")
+                try:
+                    cursor.execute("DELETE FROM sqlite_sequence WHERE name = ?", (t_name,))
+                except:
+                    pass
+                print(f"removed: DB table '{t_name}' in {os.path.basename(db_path)}")
         
         conn.commit()
-
         cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
         remaining = [r[0] for r in cursor.fetchall()]
         conn.close()
 
         if not remaining or (len(remaining) == 1 and remaining[0] == config.TABLE_GEOLOGY):
-            silent_delete(DB_DIR)
+            silent_delete(os.path.dirname(db_path))
             
     except Exception as e:
         print(f"error: database access ({e})")
 
+
+# ==============================================================================
+# АДАПТИВНЫЙ СКАНЕР РЕАЛЬНОГО СОСТОЯНИЯ ДИСКА (DISCOVERY ENGINE)
+# ==============================================================================
+
+def get_existing_research_modes():
+    existing = set()
+
+    if os.path.exists(EXPORT_DIR):
+        for item in os.listdir(EXPORT_DIR):
+            p = os.path.join(EXPORT_DIR, item)
+            if os.path.isdir(p) and os.listdir(p):
+                existing.add(item)
+
+    if os.path.exists(SANDBOX_DIR):
+        for item in os.listdir(SANDBOX_DIR):
+            p = os.path.join(SANDBOX_DIR, item)
+            if os.path.isdir(p) and os.listdir(p):
+                existing.add(item)
+
+    for db_f in [DB_FILE, SANDBOX_DB_FILE]:
+        if os.path.exists(db_f):
+            try:
+                conn = sqlite3.connect(db_f)
+                cursor = conn.cursor()
+                cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name != ?", (config.TABLE_GEOLOGY,))
+                for row in cursor.fetchall():
+                    mode_clean = row[0].replace('_taxonomy', '')
+                    existing.add(mode_clean)
+                conn.close()
+            except:
+                pass
+
+    return sorted(list(existing))
+
+def get_existing_catalog_modes():
+    existing = set()
+    for root_dir in [EXPORT_DIR, SANDBOX_DIR]:
+        if os.path.exists(root_dir):
+            for item in os.listdir(root_dir):
+                cat_file = os.path.join(root_dir, item, "species_catalog.json")
+                if os.path.exists(cat_file):
+                    existing.add(item)
+    return sorted(list(existing))
+
+def get_existing_models_modes():
+    if not os.path.exists(MODELS_ROOT):
+        return []
+    try:
+        items = os.listdir(MODELS_ROOT)
+        return sorted([it for it in items if os.path.isdir(os.path.join(MODELS_ROOT, it))])
+    except:
+        return []
+
+def has_history_files():
+    return any(os.path.exists(f) for f in HISTORY_FILES)
+
+def has_logs():
+    if not os.path.exists(LOGS_DIR):
+        return False
+    return any(f.endswith('.log') for f in os.listdir(LOGS_DIR))
+
+
+# ==============================================================================
+# ИНТЕРАКТИВНОЕ АДАПТИВНОЕ МЕНЮ
+# ==============================================================================
+
+def select_from_existing(title, existing_items):
+    if not existing_items:
+        return None
+
+    print(f"\n--- {title} ---")
+    print("a. ALL (Global)")
+
+    for i, item in enumerate(existing_items, 1):
+        print(f"{i}. {item.capitalize()}")
+    print("0. Cancel")
+
+    c = input("Select: ").lower().strip()
+    if c == 'a':
+        return 'all'
+    if c.isdigit():
+        idx = int(c)
+        if 1 <= idx <= len(existing_items):
+            return existing_items[idx - 1]
+    return None
+
+
+# ==============================================================================
+# ОПЕРАЦИИ ОЧИСТКИ
+# ==============================================================================
+
 def run_research_cleanup():
-    target = get_target_menu("RESEARCH CLEANUP")
-    if not target: return
-    
+    modes = get_existing_research_modes()
+    if not modes and not has_logs() and not os.path.exists(DB_DIR) and not os.path.exists(SANDBOX_DIR):
+        print("\nResearch data is already empty.")
+        return
+
+    if not modes:
+        print("\nConfirm cleanup of logs and database cache? (y/n): ", end="")
+        if input().lower() == 'y':
+            print()
+            silent_delete(EXPORT_DIR)
+            silent_delete(SANDBOX_DIR)
+            silent_delete(DB_DIR)
+            clean_logs()
+        return
+
+    target = select_from_existing("RESEARCH CLEANUP", modes)
+    if not target:
+        return
+
     print(f"\nConfirm RESEARCH cleanup: {target}? (y/n): ", end="")
-    if input().lower() != 'y': return
-    print() 
+    if input().lower() != 'y':
+        return
+    print()
 
     if target == 'all':
-        # Глобально: удаляем все хранилища (master и sandbox), базу и логи
-        silent_delete(STORAGE_DIR)
+        silent_delete(EXPORT_DIR)
+        silent_delete(SANDBOX_DIR)
         silent_delete(DB_DIR)
         clean_logs()
     else:
-        # Локально: чистим подпапку режима во всех слоях (master и sandbox)
-        for layer in [config.MASTER_NAME, config.SANDBOX_NAME]:
-            mode_storage = os.path.join(STORAGE_DIR, layer, target)
-            silent_delete(mode_storage)
-            
-            # Уборка пустой папки слоя
-            layer_dir = os.path.join(STORAGE_DIR, layer)
-            if os.path.exists(layer_dir) and not os.listdir(layer_dir):
-                silent_delete(layer_dir)
+        silent_delete(os.path.join(EXPORT_DIR, target))
+        silent_delete(os.path.join(SANDBOX_DIR, target))
+        
+        if os.path.exists(EXPORT_DIR) and not os.listdir(EXPORT_DIR):
+            silent_delete(EXPORT_DIR)
+        if os.path.exists(SANDBOX_DIR) and not os.listdir(SANDBOX_DIR):
+            silent_delete(SANDBOX_DIR)
 
-        if os.path.exists(STORAGE_DIR) and not os.listdir(STORAGE_DIR):
-            silent_delete(STORAGE_DIR)
-            
-        clean_db_tables(target)
+        clean_db_tables(target, DB_FILE)
+        clean_db_tables(target, SANDBOX_DB_FILE)
         clean_logs()
 
-def get_target_menu(title):
-    print(f"\n--- {title} ---")
-    print("a. ALL (Global)")
-    modes = list(config.WIKI_SETTINGS.keys())
-    for i, mode in enumerate(modes, 1):
-        print(f"{i}. {mode.capitalize()}")
-    print("0. Cancel")
-    c = input("Select: ").lower().strip()
-    if c == 'a': return 'all'
-    if c.isdigit() and 1 <= int(c) <= len(modes): return modes[int(c)-1]
-    return None
 
 def run_catalog_cleanup():
-    target = get_target_menu("SPECIES CATALOG CLEANUP")
-    if not target: return
-    
+    modes = get_existing_catalog_modes()
+    if not modes:
+        print("\nNo species_catalog.json files found.")
+        return
+
+    target = select_from_existing("CATALOG CLEANUP", modes)
+    if not target:
+        return
+
     print(f"\nConfirm CATALOG delete: {target}? (y/n): ", end="")
-    if input().lower() != 'y': return
+    if input().lower() != 'y':
+        return
     print()
 
-    layers = [config.MASTER_NAME, config.SANDBOX_NAME]
-    
     if target == 'all':
-        for layer in layers:
-            layer_path = os.path.join(STORAGE_DIR, layer)
-            if not os.path.exists(layer_path): continue
-            
-            modes = [m for m in os.listdir(layer_path) if os.path.isdir(os.path.join(layer_path, m))]
-            for mode in modes:
-                catalog_path = os.path.join(layer_path, mode, "species_catalog.json")
-                silent_delete(catalog_path)
+        for root_dir in [EXPORT_DIR, SANDBOX_DIR]:
+            if not os.path.exists(root_dir):
+                continue
+            for mode in os.listdir(root_dir):
+                silent_delete(os.path.join(root_dir, mode, "species_catalog.json"))
     else:
-        for layer in layers:
-            catalog_path = os.path.join(STORAGE_DIR, layer, target, "species_catalog.json")
-            silent_delete(catalog_path)
+        for root_dir in [EXPORT_DIR, SANDBOX_DIR]:
+            silent_delete(os.path.join(root_dir, target, "species_catalog.json"))
+
+
+def run_models_cleanup():
+    modes = get_existing_models_modes()
+    if not modes and (not os.path.exists(MODELS_ROOT) or not os.listdir(MODELS_ROOT)):
+        print("\nModels directory is already empty.")
+        return
+
+    target = select_from_existing("MODELS CLEANUP (DISK E:)", modes)
+    if not target:
+        return
+
+    print(f"\nConfirm MODELS wipe: {target}? (y/n): ", end="")
+    if input().lower() != 'y':
+        return
+    print()
+
+    if target == 'all':
+        for item in os.listdir(MODELS_ROOT):
+            silent_delete(os.path.join(MODELS_ROOT, item))
+        if is_junction(MODELS_ROOT):
+            print("keeped: models (Directory Junction preserved)")
+        else:
+            silent_delete(MODELS_ROOT)
+    else:
+        mode_path = os.path.join(MODELS_ROOT, target)
+        silent_delete(mode_path)
+
+
+def run_history_cleanup():
+    existing_h = [f for f in HISTORY_FILES if os.path.exists(f)]
+    if not existing_h:
+        print("\nHistory files are already empty.")
+        return
+
+    print("\nConfirm HISTORY files wipe? (y/n): ", end="")
+    if input().lower() != 'y':
+        return
+    print()
+    for f in existing_h:
+        silent_delete(f)
+
+
+# ==============================================================================
+# ТОЧКА ВХОДА (ДИНАМИЧЕСКОЕ ГЛАВНОЕ МЕНЮ)
+# ==============================================================================
 
 def main():
     while True:
+        research_modes = get_existing_research_modes()
+        catalog_modes = get_existing_catalog_modes()
+        models_modes = get_existing_models_modes()
+        has_hist = has_history_files()
+        has_any_logs = has_logs()
+
+        menu_options = {}
+
+        if research_modes or has_any_logs or os.path.exists(DB_DIR) or os.path.exists(SANDBOX_DIR):
+            count_str = f" ({len(research_modes)} modes)" if research_modes else ""
+            menu_options['r'] = f"Research Cleanup{count_str} (Data/DB/Logs)"
+
+        if catalog_modes:
+            menu_options['c'] = f"Catalog Cleanup  ({len(catalog_modes)} catalogs)"
+
+        if models_modes:
+            menu_options['m'] = f"Models Cleanup   ({len(models_modes)} modes on Disk E:)"
+
+        if has_hist:
+            menu_options['h'] = "History Cleanup  (project & sandbox history)"
+
         print(f"\n=== PFL RESET ===")
-        print("r. Research Cleanup (Data/DB/Logs)")
-        print("c. Catalog Cleanup  (species_catalog.json)")
-        print("m. Models Cleanup   (Disk E Assets)")
-        print("h. History Cleanup  (History logs)")
-        print("0. Exit")
-        
-        choice = input("Select: ").lower().strip()
-        if choice == 'r': 
-            run_research_cleanup()
-        elif choice == 'c': 
-            run_catalog_cleanup()
-        elif choice == 'm':
-            target = get_target_menu("MODELS CLEANUP")
-            if target:
-                print(f"\nConfirm MODELS: {target}? (y/n): ", end="")
-                if input().lower() == 'y':
-                    smart_models_wipe(target)
-        elif choice == 'h':
-            print(f"\nConfirm HISTORY: history files? (y/n): ", end="")
-            if input().lower() == 'y':
-                print() 
-                # Чистим историю и мастера, и песочницы
-                silent_delete(os.path.join(BASE_DIR, "project_history.txt"))
-                silent_delete(os.path.join(BASE_DIR, "sandbox_history.txt"))
-        elif choice == '0': 
+        if not menu_options:
+            print("System is completely clean. Nothing to reset.")
             break
+
+        for key, text in menu_options.items():
+            print(f"{key}. {text}")
+        print("0. Exit")
+
+        choice = input("Select: ").lower().strip()
+        if choice == '0':
+            break
+
+        if choice in menu_options:
+            if choice == 'r':
+                run_research_cleanup()
+            elif choice == 'c':
+                run_catalog_cleanup()
+            elif choice == 'm':
+                run_models_cleanup()
+            elif choice == 'h':
+                run_history_cleanup()
+        else:
+            print("Invalid option.")
 
 if __name__ == "__main__":
     main()

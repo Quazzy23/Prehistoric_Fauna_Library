@@ -145,11 +145,13 @@ TABLE_GEOLOGY = "geological_time"             # Общая таблица гео
 
 # [7] ДИНАМИЧЕСКИЕ ПУТИ К РЕЕСТРАМ (REGISTRY PATHS)
 CUSTOM_LISTS_DIR = "custom_lists"
-STORAGE_BASE_NAME = "export"
+PRODUCTION_EXPORT_DIR = "export"
+SANDBOX_EXPORT_DIR = "sandbox"
 
-# --- А) ПУТИ ДЛЯ ИССЛЕДОВАНИЯ (RESEARCH) ---
-# Эти пути переключаются между master и sandbox
-STORAGE_ROOT  = os.path.join(STORAGE_BASE_NAME, DATA_LAYER, RESEARCH_MODE)
+# Если IS_MASTER = True -> export/dinosaurs/
+# Если IS_MASTER = False -> sandbox/dinosaurs/
+STORAGE_ROOT = os.path.join(PRODUCTION_EXPORT_DIR, RESEARCH_MODE) if IS_MASTER else os.path.join("sandbox", RESEARCH_MODE)
+
 TABLES_DIR    = os.path.join(STORAGE_ROOT, "tables")
 SNAPSHOTS_DIR = os.path.join(STORAGE_ROOT, "snapshots")
 
@@ -157,15 +159,22 @@ MASTER_CATALOG   = os.path.join(STORAGE_ROOT, "species_catalog.json")
 DELETED_REGISTRY = os.path.join(STORAGE_ROOT, "deleted_registry.json")
 MIGRATIONS_FILE  = os.path.join(STORAGE_ROOT, "known_migrations.json")
 
-# --- Б) ПУТИ ДЛЯ ПРОИЗВОДСТВА (PRODUCTION) ---
-# Эти пути ВСЕГДА ведут строго в master
-PROD_ROOT           = os.path.join(STORAGE_BASE_NAME, MASTER_NAME, RESEARCH_MODE)
+# --- ПРОИЗВОДСТВО (PRODUCTION) ---
+PROD_ROOT           = os.path.join(PRODUCTION_EXPORT_DIR, RESEARCH_MODE)
 PROD_TABLES_DIR     = os.path.join(PROD_ROOT, "tables")
 PROD_MASTER_CATALOG = os.path.join(PROD_ROOT, "species_catalog.json")
 PROD_DELETED_REG    = os.path.join(PROD_ROOT, "deleted_registry.json")
 PROD_MIGRATIONS     = os.path.join(PROD_ROOT, "known_migrations.json")
 
-# Файл истории изменений
+# База и история (динамические)
+MASTER_DB_NAME = "prehistoric_library.sqlite"
+SANDBOX_DB_NAME = "sandbox_library.sqlite"
+DB_NAME = MASTER_DB_NAME if IS_MASTER else SANDBOX_DB_NAME
+
+# Пути к базам данных
+DB_DIR = "database" if IS_MASTER else os.path.join("sandbox", "database")
+
+# История изменений
 HISTORY_FILE = "project_history.txt" if IS_MASTER else "sandbox_history.txt"
 
 

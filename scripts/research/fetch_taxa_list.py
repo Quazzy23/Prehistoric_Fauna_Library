@@ -15,10 +15,7 @@ from bs4 import BeautifulSoup
 # Подключение корневой конфигурации PFL
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
-try:
-    import local_settings
-except ImportError:
-    local_settings = None
+import local_settings
 
 # ==============================================================================
 # ПЕРЕКЛЮЧАТЕЛЬ СКОРОСТИ И РЕЖИМА ОБХОДА
@@ -49,7 +46,7 @@ file_handler = logging.FileHandler(LOG_FILE, mode='w', encoding='utf-8')
 file_handler.setFormatter(logging.Formatter('%(asctime)s [%(levelname)s] %(message)s', datefmt='%Y-%m-%d %H:%M:%S'))
 logger.addHandler(file_handler)
 
-USER_EMAIL = getattr(local_settings, 'USER_EMAIL', 'researcher@pfl-project.org')
+USER_EMAIL = local_settings.USER_EMAIL
 HEADERS = {'User-Agent': f'PrehistoricFaunaLibraryCollector/2.0 (mailto:{USER_EMAIL})'}
 
 START_PAGE = config.WIKI_START_URL
@@ -57,6 +54,12 @@ STOP_PAGE = config.WIKI_STOP_URL
 
 # Секции инфобокса, которые обрабатываются исключительно на страницах рода
 GENUS_ONLY_CHILD_HEADERS = ["type species", "type genus"]
+
+# Секции инфобокса, которые всегда пропускаем (не содержат дочерних таксонов)
+IGNORED_TAXOBOX_HEADERS = [
+    "temporal range", "fossil range", "conservation status",
+    "binomial name", "cladogram", "phylogeny"
+]
 
 
 # ==============================================================================
@@ -178,7 +181,7 @@ class TaxonomyScopeValidator:
             raw_href = taxo_a.get('href').split('#')[0]
             taxo_url = urljoin(config.BASE_WIKI_URL, raw_href)
         else:
-            taxo_url = f"{config.BASE_WIKI_URL}Template:Taxonomy/{taxon_name}"
+            taxo_url = f"{config.BASE_WIKI_URL}/wiki/Template:Taxonomy/{taxon_name}"
 
         try:
             resp = session.get(taxo_url, timeout=10)
@@ -386,21 +389,10 @@ class TaxaTreeCrawler:
     def _extract_from_taxobox(self, infobox, is_genus_page):
         """
         Базовый экстрактор: структурный сбор из infobox biota.
-        Парсит всё, что расположено ниже классификации и выше синонимов.
+        Проходит по строкам таблицы сверху вниз строго один раз.
         """
         all_items = []
         rows = infobox.find_all('tr')
-
-        # 1. На странице рода: забираем Type species (если оформлен отдельной строкой)
-        if is_genus_page:
-            for tr in rows:
-                th = tr.find('th')
-                if th and any(tg in th.get_text(" ", strip=True).lower() for tg in GENUS_ONLY_CHILD_HEADERS):
-                    td = tr.find('td') or (tr.find_next_sibling('tr').find('td') if tr.find_next_sibling('tr') else None)
-                    if td:
-                        all_items.extend(self.parse_tree_items(td, is_genus_page=True))
-
-        # 2. Сбор строк потомков (subdivision)
         handled_tds = set()
         passed_classification = False
 
@@ -426,15 +418,15 @@ class TaxaTreeCrawler:
             if not passed_classification:
                 continue
 
-            # На кладе блокируем Type species
+            # На кладе блокируем Type species (защита от скачков на форораках)
             if not is_genus_page and any(tg in th_text for tg in GENUS_ONLY_CHILD_HEADERS):
                 bad_td = tr.find('td') or (tr.find_next_sibling('tr').find('td') if tr.find_next_sibling('tr') else None)
                 if bad_td:
                     handled_tds.add(id(bad_td))
                 continue
 
-            # Пропускаем геологию и статус
-            if any(ign in th_text for ign in ["temporal range", "fossil range", "conservation status", "binomial name", "cladogram", "phylogeny"]):
+            # Пропускаем геологию, статус и кладограммы
+            if any(ign in th_text for ign in IGNORED_TAXOBOX_HEADERS):
                 continue
 
             td = tr.find('td')
@@ -446,12 +438,24 @@ class TaxaTreeCrawler:
             # Защита от дублей ячеек
             if td and id(td) not in handled_tds:
                 handled_tds.add(id(td))
+
+                new_items = []
                 root_lists = [ul for ul in td.find_all(['ul', 'ol']) if not ul.find_parent('li')]
                 if root_lists:
                     for r_list in root_lists:
-                        all_items.extend(self.parse_tree_items(r_list, is_genus_page))
+                        new_items.extend(self.parse_tree_items(r_list, is_genus_page))
                 else:
-                    all_items.extend(self.parse_tree_items(td, is_genus_page))
+                    new_items.extend(self.parse_tree_items(td, is_genus_page))
+
+                # Защита от дублей ссылок на одной странице (Type species + Species) и уже посещенных URL
+                for it in new_items:
+                    if it[0] == 'LINK':
+                        c_url = it[2]
+                        already_in_list = any(x[0] == 'LINK' and x[2] == c_url for x in all_items)
+                        if not already_in_list and c_url not in self.visited_urls:
+                            all_items.append(it)
+                    else:
+                        all_items.append(it)
 
         return all_items
 
@@ -733,7 +737,7 @@ class TaxaTreeCrawler:
                 custom_genera = [clean_text(line) for line in f if clean_text(line)]
 
             for name in custom_genera:
-                g_url = f"{config.BASE_WIKI_URL}{name}"
+                g_url = f"{config.BASE_WIKI_URL}/wiki/{name.replace(' ', '_')}"
                 if self.fast_mode:
                     self._bfs_crawl(name, g_url, session)
                 else:
@@ -747,7 +751,7 @@ class TaxaTreeCrawler:
 
         if not config.BRIEF_CONSOLE:
             print()
-            print("Crawl completed.")
+            print("Discovery completed.")
 
         # 1. Логируем завершение обнаружения на двух отдельных строках
         logger.info("Discovery finished.")

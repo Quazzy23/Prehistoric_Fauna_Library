@@ -57,7 +57,7 @@ def run_final_audit():
     if config.USE_CUSTOM_LIST:
         source_name = config.CUSTOM_LIST_NAME
     else:
-        source_name = "genera_list.csv"
+        source_name = "target_pages.csv"
     
     snapshot_path = os.path.join(SNAPSHOT_DIR, f"{source_name.split('.')[0]}.json")
     

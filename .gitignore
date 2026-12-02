@@ -4,6 +4,7 @@ models/
 # 2. Локальные данные
 custom_lists/
 export/
+sandbox/
 database/
 __pycache__/
 
