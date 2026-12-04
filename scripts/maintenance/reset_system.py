@@ -12,19 +12,16 @@ sys.path.append(os.path.join(BASE_DIR, "scripts"))
 import config
 
 # --- ПУТИ БЕРУТСЯ СТРОГО И ИСКЛЮЧИТЕЛЬНО ИЗ CONFIG.PY ---
-EXPORT_DIR = os.path.join(BASE_DIR, config.PRODUCTION_EXPORT_DIR)
-SANDBOX_DIR = os.path.join(BASE_DIR, config.SANDBOX_EXPORT_DIR)
+EXPORT_DIR = os.path.join(BASE_DIR, config.EXPORT_DIR)
 
-DB_DIR = os.path.join(BASE_DIR, "database")
+DB_DIR = os.path.join(BASE_DIR, config.DB_DIR)
 DB_FILE = os.path.join(DB_DIR, config.DB_NAME)
-SANDBOX_DB_FILE = os.path.join(BASE_DIR, "sandbox", "database", config.SANDBOX_DB_NAME)
 
 MODELS_ROOT = os.path.join(BASE_DIR, "models")
 LOGS_DIR = config.LOGS_DIR
 
 HISTORY_FILES = [
-    os.path.join(BASE_DIR, config.HISTORY_FILE),
-    os.path.join(BASE_DIR, "sandbox_history.txt")
+    os.path.join(BASE_DIR, config.HISTORY_FILE)
 ]
 
 # ==============================================================================
@@ -119,35 +116,27 @@ def get_existing_research_modes():
             if os.path.isdir(p) and os.listdir(p):
                 existing.add(item)
 
-    if os.path.exists(SANDBOX_DIR):
-        for item in os.listdir(SANDBOX_DIR):
-            p = os.path.join(SANDBOX_DIR, item)
-            if os.path.isdir(p) and os.listdir(p):
-                existing.add(item)
-
-    for db_f in [DB_FILE, SANDBOX_DB_FILE]:
-        if os.path.exists(db_f):
-            try:
-                conn = sqlite3.connect(db_f)
-                cursor = conn.cursor()
-                cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name != ?", (config.TABLE_GEOLOGY,))
-                for row in cursor.fetchall():
-                    mode_clean = row[0].replace('_taxonomy', '')
-                    existing.add(mode_clean)
-                conn.close()
-            except:
-                pass
+    if os.path.exists(DB_FILE):
+        try:
+            conn = sqlite3.connect(DB_FILE)
+            cursor = conn.cursor()
+            cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name != ?", (config.TABLE_GEOLOGY,))
+            for row in cursor.fetchall():
+                mode_clean = row[0].replace('_taxonomy', '')
+                existing.add(mode_clean)
+            conn.close()
+        except:
+            pass
 
     return sorted(list(existing))
 
 def get_existing_catalog_modes():
     existing = set()
-    for root_dir in [EXPORT_DIR, SANDBOX_DIR]:
-        if os.path.exists(root_dir):
-            for item in os.listdir(root_dir):
-                cat_file = os.path.join(root_dir, item, "species_catalog.json")
-                if os.path.exists(cat_file):
-                    existing.add(item)
+    if os.path.exists(EXPORT_DIR):
+        for item in os.listdir(EXPORT_DIR):
+            cat_file = os.path.join(EXPORT_DIR, item, "species_catalog.json")
+            if os.path.exists(cat_file):
+                existing.add(item)
     return sorted(list(existing))
 
 def get_existing_models_modes():
@@ -199,7 +188,7 @@ def select_from_existing(title, existing_items):
 
 def run_research_cleanup():
     modes = get_existing_research_modes()
-    if not modes and not has_logs() and not os.path.exists(DB_DIR) and not os.path.exists(SANDBOX_DIR):
+    if not modes and not has_logs() and not os.path.exists(DB_DIR):
         print("\nResearch data is already empty.")
         return
 
@@ -208,7 +197,6 @@ def run_research_cleanup():
         if input().lower() == 'y':
             print()
             silent_delete(EXPORT_DIR)
-            silent_delete(SANDBOX_DIR)
             silent_delete(DB_DIR)
             clean_logs()
         return
@@ -224,20 +212,14 @@ def run_research_cleanup():
 
     if target == 'all':
         silent_delete(EXPORT_DIR)
-        silent_delete(SANDBOX_DIR)
         silent_delete(DB_DIR)
         clean_logs()
     else:
         silent_delete(os.path.join(EXPORT_DIR, target))
-        silent_delete(os.path.join(SANDBOX_DIR, target))
-        
         if os.path.exists(EXPORT_DIR) and not os.listdir(EXPORT_DIR):
             silent_delete(EXPORT_DIR)
-        if os.path.exists(SANDBOX_DIR) and not os.listdir(SANDBOX_DIR):
-            silent_delete(SANDBOX_DIR)
 
         clean_db_tables(target, DB_FILE)
-        clean_db_tables(target, SANDBOX_DB_FILE)
         clean_logs()
 
 
@@ -257,14 +239,11 @@ def run_catalog_cleanup():
     print()
 
     if target == 'all':
-        for root_dir in [EXPORT_DIR, SANDBOX_DIR]:
-            if not os.path.exists(root_dir):
-                continue
-            for mode in os.listdir(root_dir):
-                silent_delete(os.path.join(root_dir, mode, "species_catalog.json"))
+        if os.path.exists(EXPORT_DIR):
+            for mode in os.listdir(EXPORT_DIR):
+                silent_delete(os.path.join(EXPORT_DIR, mode, "species_catalog.json"))
     else:
-        for root_dir in [EXPORT_DIR, SANDBOX_DIR]:
-            silent_delete(os.path.join(root_dir, target, "species_catalog.json"))
+        silent_delete(os.path.join(EXPORT_DIR, target, "species_catalog.json"))
 
 
 def run_models_cleanup():
@@ -322,7 +301,7 @@ def main():
 
         menu_options = {}
 
-        if research_modes or has_any_logs or os.path.exists(DB_DIR) or os.path.exists(SANDBOX_DIR):
+        if research_modes or has_any_logs or os.path.exists(DB_DIR):
             count_str = f" ({len(research_modes)} modes)" if research_modes else ""
             menu_options['r'] = f"Research Cleanup{count_str} (Data/DB/Logs)"
 
@@ -333,7 +312,7 @@ def main():
             menu_options['m'] = f"Models Cleanup   ({len(models_modes)} modes on Disk E:)"
 
         if has_hist:
-            menu_options['h'] = "History Cleanup  (project & sandbox history)"
+            menu_options['h'] = "History Cleanup  (project_history.txt)"
 
         print(f"\n=== PFL RESET ===")
         if not menu_options:

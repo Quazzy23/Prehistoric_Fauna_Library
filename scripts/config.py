@@ -108,20 +108,10 @@ else:
 TAXONOMY_START_NODE = _current.get("taxonomy_node", "Dinosauromorpha")
 
 
-# [3] ОПРЕДЕЛЕНИЕ СЛОЯ (THE MASTER LAYER SWITCH)
-# True  — РЕЖИМ MASTER (Производственный эталон / Golden Data).
-# False — РЕЖИМ SANDBOX (Песочница).
-IS_MASTER = True
-
-MASTER_NAME  = "master"
-SANDBOX_NAME = "sandbox"
-DATA_LAYER   = MASTER_NAME if IS_MASTER else SANDBOX_NAME
-
-
 # [4] ЛОГИКА СБОРА ДАННЫХ (DATA INPUT & FETCH SETTINGS)
 # USE_CUSTOM_LIST: True — парсить только список родов из custom_lists/, False — полный обход дерева
-USE_CUSTOM_LIST = False
-CUSTOM_LIST_NAME = "test_genera.txt"
+USE_CUSTOM_LIST = True
+CUSTOM_LIST_NAME = "test_pages.csv"
 CREATE_CUSTOM_LIST_DIR = True
 
 
@@ -133,9 +123,8 @@ MAX_WORKERS = 20
 
 
 # [6] НАСТРОЙКИ БАЗЫ ДАННЫХ (DATABASE)
-MASTER_DB_NAME = "prehistoric_library.sqlite"
-SANDBOX_DB_NAME = "sandbox_library.sqlite"
-DB_NAME = MASTER_DB_NAME if IS_MASTER else SANDBOX_DB_NAME
+DB_DIR = "database"
+DB_NAME = "prehistoric_library.sqlite"
 
 # Названия таблиц формируются динамически под активный режим
 TABLE_SPECIES = RESEARCH_MODE                 # Например: "dinosaurs" или "cariamiformes"
@@ -143,14 +132,11 @@ TABLE_TAXONOMY = f"{RESEARCH_MODE}_taxonomy" # Например: "dinosaurs_taxo
 TABLE_GEOLOGY = "geological_time"             # Общая таблица геохронологии для всех групп
 
 
-# [7] ДИНАМИЧЕСКИЕ ПУТИ К РЕЕСТРАМ (REGISTRY PATHS)
+# [7] ЕДИНЫЕ ПУТИ К РЕЕСТРАМ (REGISTRY PATHS)
 CUSTOM_LISTS_DIR = "custom_lists"
-PRODUCTION_EXPORT_DIR = "export"
-SANDBOX_EXPORT_DIR = "sandbox"
+EXPORT_DIR = "export"
 
-# Если IS_MASTER = True -> export/dinosaurs/
-# Если IS_MASTER = False -> sandbox/dinosaurs/
-STORAGE_ROOT = os.path.join(PRODUCTION_EXPORT_DIR, RESEARCH_MODE) if IS_MASTER else os.path.join("sandbox", RESEARCH_MODE)
+STORAGE_ROOT = os.path.join(EXPORT_DIR, RESEARCH_MODE)
 
 TABLES_DIR    = os.path.join(STORAGE_ROOT, "tables")
 SNAPSHOTS_DIR = os.path.join(STORAGE_ROOT, "snapshots")
@@ -159,23 +145,7 @@ MASTER_CATALOG   = os.path.join(STORAGE_ROOT, "species_catalog.json")
 DELETED_REGISTRY = os.path.join(STORAGE_ROOT, "deleted_registry.json")
 MIGRATIONS_FILE  = os.path.join(STORAGE_ROOT, "known_migrations.json")
 
-# --- ПРОИЗВОДСТВО (PRODUCTION) ---
-PROD_ROOT           = os.path.join(PRODUCTION_EXPORT_DIR, RESEARCH_MODE)
-PROD_TABLES_DIR     = os.path.join(PROD_ROOT, "tables")
-PROD_MASTER_CATALOG = os.path.join(PROD_ROOT, "species_catalog.json")
-PROD_DELETED_REG    = os.path.join(PROD_ROOT, "deleted_registry.json")
-PROD_MIGRATIONS     = os.path.join(PROD_ROOT, "known_migrations.json")
-
-# База и история (динамические)
-MASTER_DB_NAME = "prehistoric_library.sqlite"
-SANDBOX_DB_NAME = "sandbox_library.sqlite"
-DB_NAME = MASTER_DB_NAME if IS_MASTER else SANDBOX_DB_NAME
-
-# Пути к базам данных
-DB_DIR = "database" if IS_MASTER else os.path.join("sandbox", "database")
-
-# История изменений
-HISTORY_FILE = "project_history.txt" if IS_MASTER else "sandbox_history.txt"
+HISTORY_FILE = "project_history.txt"
 
 
 # [8] НАУЧНАЯ ИЕРАРХИЯ СТАТУСОВ (SCIENTIFIC WEIGHTS)

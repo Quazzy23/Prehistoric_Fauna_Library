@@ -730,18 +730,22 @@ class TaxaTreeCrawler:
 
         root_name = unquote(urlparse(self.start_url).path.strip('/').split('/')[-1]).replace('_', ' ')
 
-        # 1. Режим кастомного списка
-        if config.USE_CUSTOM_LIST and os.path.exists(CUSTOM_LIST_PATH):
-            logger.info(f"Custom list mode active: reading {CUSTOM_LIST_PATH}")
-            with open(CUSTOM_LIST_PATH, 'r', encoding='utf-8') as f:
-                custom_genera = [clean_text(line) for line in f if clean_text(line)]
+        # 1. Режим кастомного списка (готовый CSV формата taxon;url)
+        if config.USE_CUSTOM_LIST:
+            if not os.path.exists(CUSTOM_LIST_PATH):
+                msg = f"Custom list file not found: {CUSTOM_LIST_PATH}"
+                logger.error(msg)
+                print(f"[ERROR] {msg}")
+                return
 
-            for name in custom_genera:
-                g_url = f"{config.BASE_WIKI_URL}/wiki/{name.replace(' ', '_')}"
-                if self.fast_mode:
-                    self._bfs_crawl(name, g_url, session)
-                else:
-                    self._dfs_crawl(name, g_url, session)
+            logger.info(f"Custom list mode active: loading {CUSTOM_LIST_PATH}")
+            with open(CUSTOM_LIST_PATH, 'r', encoding='utf-8-sig') as f:
+                reader = csv.DictReader(f, delimiter=';')
+                for row in reader:
+                    taxon = (row.get('taxon') or '').strip()
+                    url = (row.get('url') or '').strip()
+                    if taxon and url:
+                        self.target_manifest.append({'taxon': taxon, 'url': url})
         else:
             # 2. Обход дерева
             if self.fast_mode:

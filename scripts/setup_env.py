@@ -1,37 +1,23 @@
 import sys
 sys.dont_write_bytecode = True
+
 import os
-import re
+import subprocess
 import config
 
-# 1. ОПРЕДЕЛЕНИЕ ПУТЕЙ
 SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 BASE_DIR = os.path.dirname(SCRIPTS_DIR)
 LOCAL_PATH = os.path.join(SCRIPTS_DIR, "local_settings.py")
-    
-# Пути к шаблонам
 T_SETTINGS = os.path.join(BASE_DIR, "templates", "local_settings_template.txt")
 T_WORKSPACE = os.path.join(BASE_DIR, "templates", "workspace_template.json")
 
-def run_setup():
-    print("Starting script: SETUP_ENV")
-    
-    # 2. СЧИТЫВАНИЕ ТЕКУЩИХ ЗНАЧЕНИЙ (если файл уже есть)
-    user_values = {}
-    if os.path.exists(LOCAL_PATH):
-        try:
-            with open(LOCAL_PATH, "r", encoding="utf-8") as f:
-                for line in f:
-                    # Ищем строки вида KEY = VALUE
-                    match = re.search(r'^([A-Z_]+)\s*=\s*(.*)', line)
-                    if match:
-                        key = match.group(1)
-                        val = match.group(2).strip()
-                        user_values[key] = val
-        except Exception:
-            pass
 
-    # 4. ИНИЦИАЛИЗАЦИЯ LOCAL_SETTINGS.PY
+def run_setup():
+    print("=" * 60)
+    print("  PREHISTORIC FAUNA LIBRARY — ENVIRONMENT SETUP")
+    print("=" * 60)
+
+    # 1. ИНИЦИАЛИЗАЦИЯ LOCAL_SETTINGS.PY (если файла еще нет)
     if not os.path.exists(LOCAL_PATH):
         if os.path.exists(T_SETTINGS):
             try:
@@ -39,31 +25,62 @@ def run_setup():
                     content = f.read()
                 with open(LOCAL_PATH, "w", encoding="utf-8") as f:
                     f.write(content)
-                print(f"Local settings created from template.")
-            except Exception as e: print(f"[ERROR] Settings copy failed: {e}")
-        else: print(f"[ERROR] Template not found: {T_SETTINGS}")
-    else:
-        print("Local settings file already exists.")
+                print("[+] Created local_settings.py from template.")
+            except Exception as e:
+                print(f"[ERROR] Settings copy failed: {e}")
+        else:
+            print(f"[ERROR] Template not found: {T_SETTINGS}")
 
-    # 5. ГЕНЕРАЦИЯ ФАЙЛА WORKSPACE
+    # 2. ИНТЕРАКТИВНАЯ НАСТРОЙКА ПАПКИ MODELS (ДИСК E: ИЛИ ЛОКАЛЬНО)
+    models_path = os.path.join(BASE_DIR, "models")
+
+    if not os.path.exists(models_path):
+        print("\n[3D MODELS STORAGE SETUP]")
+        print("Where should heavy 3D models be stored?")
+        print("  - Enter full path to external drive (e.g. E:\\3D Objects\\Prehistoric_Fauna_Models)")
+        print("  - Or press ENTER to store models directly inside the project folder")
+        
+        user_input = input("\nPath > ").strip().strip('"').strip("'")
+
+        if user_input:
+            ext_models = os.path.abspath(user_input)
+            os.makedirs(ext_models, exist_ok=True)
+            try:
+                subprocess.run(f'cmd /c mklink /J "{models_path}" "{ext_models}"', shell=True, check=True)
+                print(f"[+] Directory Junction created: models -> {ext_models}")
+            except Exception as e:
+                print(f"[ERROR] Failed to create Directory Junction: {e}")
+                print("[!] Creating regular local folder instead...")
+                os.makedirs(models_path, exist_ok=True)
+        else:
+            os.makedirs(models_path, exist_ok=True)
+            print("[+] Created regular local models/ directory in project root.")
+    else:
+        print("[i] models directory / junction already exists.")
+
+    # 3. ГЕНЕРАЦИЯ ФАЙЛА WORKSPACE
     workspace_path = os.path.join(BASE_DIR, "PFL_Project.code-workspace")
-    appdata_logs = os.path.join(os.getenv('LOCALAPPDATA', ''), 'PFL_Library', 'logs').replace('\\', '/')
+    os.makedirs(config.LOGS_DIR, exist_ok=True)
+    clean_logs_path = os.path.abspath(config.LOGS_DIR).replace('\\', '/')
 
     if os.path.exists(T_WORKSPACE):
         try:
             with open(T_WORKSPACE, "r", encoding="utf-8") as f:
                 ws_template = f.read()
-            
-            # Заполняем переменные в JSON-шаблоне через замену текста
-            ws_content = ws_template.replace("{logs_path}", appdata_logs)
-            ws_content = ws_content.replace("{storage_name}", config.STORAGE_BASE_NAME)
-            
+
+            ws_content = ws_template.replace("{logs_path}", clean_logs_path)
+
             with open(workspace_path, "w", encoding="utf-8") as f:
                 f.write(ws_content)
-            print(f"VS Code Workspace updated.")
-        except Exception as e: print(f"[ERROR] Workspace generation failed: {e}")
+            print(f"[+] VS Code Workspace updated successfully.")
+            print(f"    Logs path: {clean_logs_path}")
+        except Exception as e:
+            print(f"[ERROR] Workspace generation failed: {e}")
 
-    print("Script ended: SETUP_ENV\n")
+    print("\n" + "=" * 60)
+    print("  SETUP COMPLETED SUCCESSFULLY!")
+    print("=" * 60 + "\n")
+
 
 if __name__ == "__main__":
     run_setup()

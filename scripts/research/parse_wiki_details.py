@@ -27,7 +27,6 @@ OUTPUT_FILE = os.path.join(DATA_ROOT, "raw_fauna.csv")
 CLASSIFICATION_FILE = os.path.join(DATA_ROOT, "taxonomic_tree.csv")
 GEO_REF_CSV = os.path.join(DATA_ROOT, "geochronology_ref.csv")
 
-CUSTOM_LIST_PATH = os.path.join(BASE_DIR, config.CUSTOM_LISTS_DIR, config.CUSTOM_LIST_NAME)
 MIGRATIONS_FILE = os.path.join(BASE_DIR, config.MIGRATIONS_FILE)
 
 # Настройка системного лог-файла в AppData
@@ -180,7 +179,7 @@ class TemporalRangeExtractor:
         return MISSING_VAL, MISSING_VAL
 
       temp_copy = copy.copy(temp_div)
-      for noise in temp_copy.find_all(['div', 'style'], id='Timeline-row'):
+      for noise in temp_copy.find_all(lambda t: t.get('id') == 'Timeline-row' or t.get('data-x-id') == 'Timeline-row'):
         noise.decompose()
       for noise in temp_copy.find_all('sup'):
         noise.decompose()
@@ -1030,35 +1029,27 @@ def process_single_taxon(taxon_name, page_url, initial_status, session, all_resu
 
 def load_target_pages():
     """Загружает список целевых страниц (родов и видов) из target_pages.csv."""
-    target_path = CUSTOM_LIST_PATH if config.USE_CUSTOM_LIST else INPUT_CSV
-    
-    if not os.path.exists(target_path):
-        logging.error(f"Target pages file not found: {target_path}")
-        return [], target_path
+    if not os.path.exists(INPUT_CSV):
+        logging.error(f"Target pages file not found: {INPUT_CSV}")
+        return [], INPUT_CSV
 
-    pages_info = [] 
+    pages_info = []
     try:
-        if config.USE_CUSTOM_LIST:
-            with open(target_path, 'r', encoding='utf-8') as f:
-                for line in f:
-                    if line.strip():
-                        pages_info.append({'name': line.strip(), 'url': f"{config.BASE_WIKI_URL}/wiki/{line.strip()}", 'status': MISSING_VAL})
-        else:
-            with open(target_path, 'r', encoding='utf-8-sig') as f:
-                reader = csv.DictReader(f, delimiter=';')
-                for row in reader:
-                    taxon = row.get('taxon')
-                    url = row.get('url')
-                    if taxon and url:
-                        pages_info.append({
-                            'name': taxon, 
-                            'url': url,
-                            'status': MISSING_VAL
-                        })
+        with open(INPUT_CSV, 'r', encoding='utf-8-sig') as f:
+            reader = csv.DictReader(f, delimiter=';')
+            for row in reader:
+                taxon = row.get('taxon')
+                url = row.get('url')
+                if taxon and url:
+                    pages_info.append({
+                        'name': taxon,
+                        'url': url,
+                        'status': MISSING_VAL
+                    })
     except Exception as e:
-        logging.error(f"Error reading {target_path}: {e}")
-        
-    return pages_info, target_path
+        logging.error(f"Error reading {INPUT_CSV}: {e}")
+
+    return pages_info, INPUT_CSV
 
 
 def start_mass_parsing():

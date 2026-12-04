@@ -3,6 +3,7 @@ sys.dont_write_bytecode = True
 
 import sqlite3
 import csv
+import json
 import os
 import re
 import logging
@@ -18,6 +19,7 @@ DATA_ROOT = os.path.join(BASE_DIR, config.TABLES_DIR)
 INPUT_CSV = os.path.join(DATA_ROOT, "final_fauna.csv")
 GEO_CSV = os.path.join(DATA_ROOT, "geochronology_ref.csv")
 CLASSIFICATION_CSV = os.path.join(DATA_ROOT, "taxonomic_tree.csv")
+CATALOG_JSON = os.path.join(BASE_DIR, config.MASTER_CATALOG)
 
 DB_DIR = os.path.join(BASE_DIR, "database")
 DB_FILE = os.path.join(DB_DIR, config.DB_NAME)
@@ -39,6 +41,66 @@ logging.basicConfig(
     filemode='w',
     encoding='utf-8'
 )
+
+def to_float_or_none(val):
+    if val is None or val == "" or val == "-":
+        return None
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return None
+
+def to_str_or_none(val):
+    if val is None:
+        return None
+    s = str(val).strip()
+    return s if s and s != "-" else None
+
+def enrich_species_from_catalog(cursor, table_name, catalog_path):
+    """Переносит научные замеры (образцы, длину, массу) из species_catalog.json в SQLite."""
+    if not os.path.exists(catalog_path):
+        return 0
+
+    try:
+        with open(catalog_path, 'r', encoding='utf-8') as f:
+            catalog = json.load(f)
+    except Exception as e:
+        logging.warning(f"Failed to read catalog for enrichment: {e}")
+        return 0
+
+    if not isinstance(catalog, list):
+        return 0
+
+    updated_count = 0
+    for item in catalog:
+        if item.get("is_archived", False):
+            continue
+
+        genus = str(item.get("genus", "")).strip()
+        species = str(item.get("species", "")).strip()
+        if not genus or not species:
+            continue
+
+        base_spec = to_str_or_none(item.get("base_specimen"))
+        scale_spec = to_str_or_none(item.get("scale_specimen"))
+        length_val = to_float_or_none(item.get("length"))
+        mass_val = to_float_or_none(item.get("mass"))
+
+        if base_spec is None and scale_spec is None and length_val is None and mass_val is None:
+            continue
+
+        cursor.execute(
+            f"""
+            UPDATE [{table_name}]
+            SET base_specimen = ?, scale_specimen = ?, length = ?, mass = ?
+            WHERE LOWER(genus) = ? AND LOWER(species) = ?
+            """,
+            (base_spec, scale_spec, length_val, mass_val, genus.lower(), species.lower())
+        )
+        if cursor.rowcount > 0:
+            updated_count += 1
+
+    return updated_count
 
 def build_database():
     logging.info("--- SCRIPT START: BUILD_DB ---")
@@ -129,7 +191,8 @@ def build_database():
             CREATE TABLE [{config.TABLE_SPECIES}] (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 genus TEXT, species TEXT, is_type BOOLEAN, is_extant TEXT, status TEXT,
-                clade TEXT, stage TEXT, age_ma TEXT, author TEXT, year INTEGER
+                clade TEXT, stage TEXT, age_ma TEXT, author TEXT, year INTEGER,
+                base_specimen TEXT, scale_specimen TEXT, length REAL, mass REAL
             )""")
 
         # Таблица геохронологии (общая для всех, пересоздаем безопасно)
@@ -232,6 +295,11 @@ def build_database():
         logging.info(f"Species table: OK (Imported {n_species} records)")
     except Exception as e: 
         errors.append(f"Species import failed: {e}")
+
+    # Г) Обогащение научными замерами из species_catalog.json
+    enriched = enrich_species_from_catalog(cursor, config.TABLE_SPECIES, CATALOG_JSON)
+    if enriched > 0:
+        logging.info(f"Research metrics enrichment: {enriched} species updated from catalog")
 
     conn.commit()
     conn.close()

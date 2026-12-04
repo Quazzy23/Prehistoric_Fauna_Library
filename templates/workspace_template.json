@@ -11,7 +11,9 @@
     ],
     "settings": {
         "files.exclude": {
-            "PFL_Project.code-workspace": true
+            "PFL_Project.code-workspace": true,
+            "**/.git": true,
+            "**/__pycache__": true
         }
     }
 }

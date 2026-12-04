@@ -97,6 +97,10 @@ def sync_stages():
     report_out_of_bounds = []
 
     for i, row in enumerate(reader, 1):
+        if not config.BRIEF_CONSOLE:
+            sys.stdout.write(f"\rSyncing... [{i}/{total}]")
+            sys.stdout.flush()
+
         full_name = f"{row['genus']} {row['species']}"
         age_str = row['age']
         current_stage = row['stage']
@@ -191,12 +195,8 @@ def sync_stages():
             row['stage'] = new_stage
         
         final_data.append(row)
-        
-        # Счетчик в консоли
-        if not config.BRIEF_CONSOLE:
-            sys.stdout.write(f"\rSyncing... [{i}/{total}]")
-            sys.stdout.flush()
-        time.sleep(0.0005) # Задержка для красоты прогресса
+
+    # 6. ЗАВЕРШЕНИЕ
 
     # 6. ЗАВЕРШЕНИЕ
     if not config.BRIEF_CONSOLE:
