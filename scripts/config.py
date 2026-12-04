@@ -110,7 +110,7 @@ TAXONOMY_START_NODE = _current.get("taxonomy_node", "Dinosauromorpha")
 
 # [4] ЛОГИКА СБОРА ДАННЫХ (DATA INPUT & FETCH SETTINGS)
 # USE_CUSTOM_LIST: True — парсить только список родов из custom_lists/, False — полный обход дерева
-USE_CUSTOM_LIST = True
+USE_CUSTOM_LIST = False
 CUSTOM_LIST_NAME = "test_pages.csv"
 CREATE_CUSTOM_LIST_DIR = True
 

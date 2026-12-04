@@ -4,15 +4,14 @@ models/
 # 2. Локальные данные
 custom_lists/
 export/
-sandbox/
 database/
+storage_mock/
 __pycache__/
 
 # 3. Личные настройки и рабочее пространство
 scripts/local_settings.py
 *.code-workspace
 project_history.txt
-sandbox_history.txt
 
 # 4. Скрипты обслуживания и дебаг
 scripts/maintenance/*
