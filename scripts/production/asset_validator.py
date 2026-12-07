@@ -133,8 +133,9 @@ def run_inspection():
         "metrics": {"length": None, "mass": None}
     }
 
-    # 1. Поиск объекта Model
-    model_obj = next((o for o in bpy.data.objects if o.type == 'MESH' and o.name.lower() == 'model'), None)
+    # 1. Поиск объекта Model (или уже стандартизированного asset_id)
+    valid_names = {'model', '__ASSET_ID__'.lower()}
+    model_obj = next((o for o in bpy.data.objects if o.type == 'MESH' and o.name.lower() in valid_names), None)
     if not model_obj:
         res["items"].append({
             "name": "Target Mesh", 
@@ -298,28 +299,38 @@ def run_inspection():
     empty_ref = next((o for o in bpy.data.objects if o.type == 'EMPTY' and o.empty_display_type == 'IMAGE' and o.data), None)
     if not empty_ref:
         res["items"].append({
-            "name": "Skeletal Ref", 
-            "status": "warning", 
-            "verdict": "No Image Empty found in scene", 
-            "can_fix": False, 
+            "name": "Skeletal Ref",
+            "status": "warning",
+            "verdict": "No Image Empty found in scene",
+            "can_fix": False,
             "action": ""
         })
     else:
-        ref_path = empty_ref.data.filepath
-        if ref_path.startswith("//") or "skeletal" in ref_path.lower():
-            res["items"].append({
-                "name": "Skeletal Ref", 
-                "status": "ok", 
-                "verdict": "Relative path valid", 
-                "can_fix": False, 
-                "action": ""
-            })
+        ref_path = (empty_ref.data.filepath or "").replace("\\", "/")
+        if ref_path.startswith("//"):
+            abs_ref = bpy.path.abspath(ref_path)
+            if os.path.exists(abs_ref):
+                res["items"].append({
+                    "name": "Skeletal Ref",
+                    "status": "ok",
+                    "verdict": f"Relative path valid ({ref_path})",
+                    "can_fix": False,
+                    "action": ""
+                })
+            else:
+                res["items"].append({
+                    "name": "Skeletal Ref",
+                    "status": "warning",
+                    "verdict": f"Missing file at '{ref_path}'",
+                    "can_fix": True,
+                    "action": "fix_ref_path"
+                })
         else:
             res["items"].append({
-                "name": "Skeletal Ref", 
-                "status": "warning", 
-                "verdict": "Absolute image path detected", 
-                "can_fix": True, 
+                "name": "Skeletal Ref",
+                "status": "warning",
+                "verdict": f"Absolute path detected ({os.path.basename(ref_path)})",
+                "can_fix": True,
                 "action": "fix_ref_path"
             })
 
@@ -370,7 +381,7 @@ print("___PFL_INSPECT_START___" + json.dumps(output) + "___PFL_INSPECT_END___")
 """
 
 
-def inspect_mesh(local_model_dir):
+def inspect_mesh(local_model_dir, asset_id=""):
     """Запускает фоновый Blender и возвращает структурированный отчет валидации."""
     blend_files = [f for f in os.listdir(local_model_dir) if f.lower().endswith(".blend")]
     if len(blend_files) == 0:
@@ -399,6 +410,7 @@ def inspect_mesh(local_model_dir):
         BLENDER_INSPECT_SCRIPT
         .replace("__MIN_TRIS__", str(MIN_TRIANGLES))
         .replace("__MAX_TRIS__", str(MAX_TRIANGLES))
+        .replace("__ASSET_ID__", asset_id)
     )
     cmd = [blender_exe, "-b", blend_path, "--python-expr", script_code]
     proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
@@ -428,7 +440,7 @@ def inspect_mesh(local_model_dir):
 
 
 def fix_mesh_issue(local_model_dir, asset_id, action_name):
-    """Выполняет исправление ошибок или финальную стандартизацию в .blend файле."""
+    """Выполняет точечное исправление предупреждений или финальную стандартизацию при Submit."""
     blend_files = [f for f in os.listdir(local_model_dir) if f.lower().endswith(".blend")]
     if not blend_files:
         return False, "No .blend file to fix"
@@ -438,76 +450,83 @@ def fix_mesh_issue(local_model_dir, asset_id, action_name):
     blender_exe = getattr(local_settings, "BLENDER_PATH", "")
 
     fix_script = f"""
-import bpy, bmesh, os
+import bpy, os
 
 action = "{action_name}"
 asset_id = "{asset_id}"
 
-model_obj = next((o for o in bpy.data.objects if o.type == 'MESH' and o.name.lower() == 'model'), None)
-if not model_obj:
-    model_obj = next((o for o in bpy.data.objects if o.type == 'MESH'), None)
+valid_names = {{'model', asset_id.lower()}}
+model_obj = next((o for o in bpy.data.objects if o.type == 'MESH' and o.name.lower() in valid_names), None)
+empty_ref = next((o for o in bpy.data.objects if o.type == 'EMPTY' and o.empty_display_type == 'IMAGE' and o.data), None)
 
 if model_obj:
     bpy.context.view_layer.objects.active = model_obj
     model_obj.select_set(True)
 
-    # 1. Авто-стандартизация имени меша и данных
-    model_obj.name = asset_id
-    if model_obj.data:
-        model_obj.data.name = asset_id
-
-    # 2. Авто-создание/переименование коллекции в asset_id
-    target_col = bpy.data.collections.get(asset_id)
-    if not target_col:
-        target_col = bpy.data.collections.new(asset_id)
-        bpy.context.scene.collection.children.link(target_col)
-
-    for c in list(model_obj.users_collection):
-        c.objects.unlink(model_obj)
-    target_col.objects.link(model_obj)
-
-    # 3. Дополнительные фиксы по запросу
-    if action in ("fix_transforms", "fix_all", "standardize"):
+    if action in ("fix_transforms", "fix_all"):
         bpy.ops.object.transform_apply(location=False, rotation=True, scale=True)
 
-    if action in ("fix_subdiv", "fix_all", "standardize"):
+    if action in ("fix_subdiv", "fix_all"):
         for m in model_obj.modifiers:
             if m.type == 'SUBSURF':
                 m.levels = 0
 
-    if action in ("fix_normals", "fix_all", "standardize"):
+    if action in ("fix_normals", "fix_all"):
         bpy.ops.object.mode_set(mode='EDIT')
         bpy.ops.mesh.select_all(action='SELECT')
         bpy.ops.mesh.normals_make_consistent(inside=False)
         bpy.ops.object.mode_set(mode='OBJECT')
 
-    if action in ("fix_ref_path", "fix_all", "standardize"):
-        empty_ref = next((o for o in bpy.data.objects if o.type == 'EMPTY' and o.empty_display_type == 'IMAGE' and o.data), None)
+    # Финальная стандартизация (только перед самой отправкой)
+    if action == "standardize":
+        model_obj.name = asset_id
+        if model_obj.data:
+            model_obj.data.name = asset_id
+
+        target_col = bpy.data.collections.get(asset_id)
+        if not target_col:
+            target_col = bpy.data.collections.new(asset_id)
+            bpy.context.scene.collection.children.link(target_col)
+
+        for c in list(model_obj.users_collection):
+            c.objects.unlink(model_obj)
+        target_col.objects.link(model_obj)
+
         if empty_ref:
-            img = empty_ref.data
-            std_ref = f"//skeletal/{asset_id}_skeletal.webp"
-            img.filepath = std_ref
-            try: img.reload()
-            except: pass
+            for c in list(empty_ref.users_collection):
+                c.objects.unlink(empty_ref)
+            target_col.objects.link(empty_ref)
+
+if action in ("fix_ref_path", "fix_all", "standardize") and empty_ref:
+    img = empty_ref.data
+    img.filepath = f"//skeletal/{{asset_id}}_skeletal.webp"
+    try:
+        img.reload()
+    except Exception:
+        pass
 
 bpy.ops.wm.save_as_mainfile(filepath=bpy.data.filepath, compress=False)
 """
     try:
         subprocess.run([blender_exe, "-b", old_blend_path, "--python-expr", fix_script], check=True, capture_output=True)
-        
-        # Если имя файла отличалось от asset_id.blend, переименовываем файл на диске
-        if old_blend_path != target_blend_path:
+
+        # Переименовываем файл на диске ТОЛЬКО при финальной стандартизации
+        if action_name == "standardize" and old_blend_path != target_blend_path:
             if os.path.exists(target_blend_path):
                 os.remove(target_blend_path)
             os.rename(old_blend_path, target_blend_path)
+            check_path = target_blend_path
+        else:
+            check_path = old_blend_path
 
-        # Чистим бэкапы
         for n in range(1, 6):
-            bak = f"{target_blend_path}{n}"
+            bak = f"{check_path}{n}"
             if os.path.exists(bak):
-                try: os.remove(bak)
-                except: pass
+                try:
+                    os.remove(bak)
+                except Exception:
+                    pass
 
-        return True, "Standardized and fixed successfully"
+        return True, "Done"
     except subprocess.CalledProcessError as e:
-        return False, f"Standardization failed: {e.stderr or e.stdout}"
+        return False, f"Blender error: {e.stderr or e.stdout}"

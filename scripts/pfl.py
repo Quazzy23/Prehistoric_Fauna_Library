@@ -232,7 +232,7 @@ class MeshValidationDialog(ctk.CTkToplevel):
             widget.destroy()
 
         # Запуск инспекции
-        self.report = asset_validator.inspect_mesh(self.local_dir)
+        self.report = asset_validator.inspect_mesh(self.local_dir, self.asset_id)
         self.metrics = self.report.get("metrics", {"length": None, "mass": None})
         has_blockers = self.report.get("has_blockers", False)
 
@@ -280,6 +280,10 @@ class MeshValidationDialog(ctk.CTkToplevel):
         self.run_validation()
 
     def on_submit(self):
+        ok, msg = asset_validator.fix_mesh_issue(self.local_dir, self.asset_id, "standardize")
+        if not ok:
+            messagebox.showerror("Standardization Error", msg, parent=self)
+            return
         self.confirmed = True
         self.destroy()
 
