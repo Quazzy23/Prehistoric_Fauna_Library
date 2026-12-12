@@ -287,6 +287,114 @@ class MeshValidationDialog(ctk.CTkToplevel):
         self.confirmed = True
         self.destroy()
 
+class TextureValidationDialog(ctk.CTkToplevel):
+    """Окно предполетной проверки текстур и грума (stage: texture)"""
+    def __init__(self, parent, local_dir, asset_id, species_name):
+        super().__init__(parent)
+        self.parent = parent
+        self.local_dir = local_dir
+        self.asset_id = asset_id
+        self.species_name = species_name
+
+        self.title(f"Texture Pre-flight Validation — {species_name}")
+        self.geometry("760x640")
+        self.resizable(False, False)
+        self.grab_set()
+
+        self.confirmed = False
+
+        self.configure(fg_color="#232323")
+        self.update_idletasks()
+        x = parent.winfo_x() + (parent.winfo_width() // 2) - (760 // 2)
+        y = parent.winfo_y() + (parent.winfo_height() // 2) - (640 // 2)
+        self.geometry(f"+{x}+{y}")
+
+        header_frame = ctk.CTkFrame(self, fg_color="transparent")
+        header_frame.pack(fill="x", padx=20, pady=(15, 8))
+        ctk.CTkLabel(header_frame, text=f"Texture Checklist: {species_name}", font=("Segoe UI", 16, "bold"), text_color="#569cd6").pack(side="left")
+
+        self.scroll_frame = ctk.CTkScrollableFrame(self, fg_color="#1a1a1a", corner_radius=8, height=450)
+        self.scroll_frame.pack(fill="both", expand=True, padx=20, pady=5)
+
+        bottom_frame = ctk.CTkFrame(self, fg_color="transparent")
+        bottom_frame.pack(fill="x", padx=20, pady=15)
+
+        self.btn_fix_all = ctk.CTkButton(
+            bottom_frame, text="Fix All Warnings", fg_color="#3c3f41", hover_color="#505355",
+            font=("Segoe UI", 12, "bold"), height=40, command=self.do_fix_all
+        )
+        self.btn_fix_all.pack(side="left")
+
+        self.btn_submit = ctk.CTkButton(
+            bottom_frame, text="Confirm & Submit Work", fg_color="#2ea043", hover_color="#238636",
+            font=("Segoe UI", 12, "bold"), height=40, command=self.on_submit
+        )
+        self.btn_submit.pack(side="right")
+
+        self.run_validation()
+
+    def run_validation(self):
+        for widget in self.scroll_frame.winfo_children():
+            widget.destroy()
+
+        self.report = asset_validator.inspect_texture(self.local_dir, self.asset_id)
+        has_blockers = self.report.get("has_blockers", False)
+        icons = {"ok": "✅", "warning": "⚠️", "error": "❌"}
+
+        for item in self.report.get("items", []):
+            st = item["status"]
+            icon = icons.get(st, "🔘")
+
+            row_frame = ctk.CTkFrame(self.scroll_frame, fg_color="#252525", corner_radius=6, height=38)
+            row_frame.pack(fill="x", pady=2, padx=4)
+            row_frame.pack_propagate(False)
+
+            text_str = f"{icon}  {item['name']}: {item['verdict']}"
+            lbl = ctk.CTkLabel(
+                row_frame, text=text_str, font=("Consolas", 11),
+                text_color="#f1f1f1" if st == "ok" else ("#f1c40f" if st == "warning" else "#e74c3c"),
+                anchor="w"
+            )
+            lbl.pack(side="left", padx=10)
+
+            if item.get("can_fix", False):
+                act = item["action"]
+                b_text = item.get("btn_text", "Fix")
+                b_color = "#9e6a03" if b_text == "Assign" else "#1f6feb"
+                b_hover = "#bb8009" if b_text == "Assign" else "#388bfd"
+                fix_btn = ctk.CTkButton(
+                    row_frame, text=b_text, width=72, height=26,
+                    fg_color=b_color, hover_color=b_hover, font=("Segoe UI", 11, "bold"),
+                    command=lambda a=act: self.do_fix(a)
+                )
+                fix_btn.pack(side="right", padx=8)
+
+        if has_blockers:
+            self.btn_submit.configure(state="disabled", fg_color="#454545")
+        else:
+            self.btn_submit.configure(state="normal", fg_color="#2ea043")
+
+    def do_fix(self, action_name):
+        ok, msg = asset_validator.fix_texture_issue(self.local_dir, self.asset_id, action_name)
+        if not ok:
+            messagebox.showerror("Fix Error", msg, parent=self)
+        self.run_validation()
+
+    def do_fix_all(self):
+        # Важно: fix_all НЕ запускает assign_groom
+        ok, msg = asset_validator.fix_texture_issue(self.local_dir, self.asset_id, "fix_all")
+        if not ok:
+            messagebox.showerror("Fix Error", msg, parent=self)
+        self.run_validation()
+
+    def on_submit(self):
+        ok, msg = asset_validator.standardize_texture(self.local_dir, self.asset_id)
+        if not ok:
+            messagebox.showerror("Standardization Error", msg, parent=self)
+            return
+        self.confirmed = True
+        self.destroy()
+
 class PFLApp(ctk.CTk):
     def __init__(self):
         super().__init__()
@@ -730,24 +838,16 @@ class PFLApp(ctk.CTk):
 
             self.log(f"[i] Extracted from .blend: Length {extracted_length} m, Mass {extracted_mass} kg")
 
-        elif stage in ["texture", "rig"]:
-            dialog = InputDialog(
-                self, f"Research Metrics ({stage})",
-                "Length in meters:",
-                "Mass in kg:",
-                str(self.selected_item.get('length') or ''),
-                str(self.selected_item.get('mass') or '')
-            )
-            self.wait_window(dialog)
-            if not dialog.result:
+        elif stage == "texture":
+            tex_dialog = TextureValidationDialog(self, local_dir, self.selected_item['asset_id'], name)
+            self.wait_window(tex_dialog)
+            if not tex_dialog.confirmed:
                 return
-            length_val, mass_val = dialog.result
-            try:
-                self.selected_item['length'] = float(length_val) if length_val.strip() else None
-            except ValueError: pass
-            try:
-                self.selected_item['mass'] = float(mass_val) if mass_val.strip() else None
-            except ValueError: pass
+            self.log(f"[i] Textures validated & standardized to WebP for '{name}'.")
+
+        elif stage == "rig":
+            if not messagebox.askyesno("Confirm Rig", f"Submit finished rig for '{name}' for review?"):
+                return
 
         if not messagebox.askyesno("Confirm Submit", f"Submit stage '{stage}' for '{name}' for review?"):
             return
