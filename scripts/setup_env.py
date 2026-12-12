@@ -3,7 +3,7 @@ sys.dont_write_bytecode = True
 
 import os
 import subprocess
-import config
+import internal_config
 
 SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 BASE_DIR = os.path.dirname(SCRIPTS_DIR)
@@ -60,8 +60,8 @@ def run_setup():
 
     # 3. ГЕНЕРАЦИЯ ФАЙЛА WORKSPACE
     workspace_path = os.path.join(BASE_DIR, "PFL_Project.code-workspace")
-    os.makedirs(config.LOGS_DIR, exist_ok=True)
-    clean_logs_path = os.path.abspath(config.LOGS_DIR).replace('\\', '/')
+    os.makedirs(internal_config.LOGS_DIR, exist_ok=True)
+    clean_logs_path = os.path.abspath(internal_config.LOGS_DIR).replace('\\', '/')
 
     if os.path.exists(T_WORKSPACE):
         try:

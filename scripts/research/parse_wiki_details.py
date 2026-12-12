@@ -16,21 +16,22 @@ from concurrent.futures import ThreadPoolExecutor
 # Подтягиваем конфигурацию проекта
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
+import internal_config
 import local_settings
 
 # --- ПУТИ И НАСТРОЙКИ ---
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
-DATA_ROOT = os.path.join(BASE_DIR, config.TABLES_DIR)
+DATA_ROOT = os.path.join(BASE_DIR, internal_config.TABLES_DIR)
 INPUT_CSV = os.path.join(DATA_ROOT, "target_pages.csv")
 OUTPUT_FILE = os.path.join(DATA_ROOT, "raw_fauna.csv")
 CLASSIFICATION_FILE = os.path.join(DATA_ROOT, "taxonomic_tree.csv")
 GEO_REF_CSV = os.path.join(DATA_ROOT, "geochronology_ref.csv")
 
-MIGRATIONS_FILE = os.path.join(BASE_DIR, config.MIGRATIONS_FILE)
+MIGRATIONS_FILE = os.path.join(BASE_DIR, internal_config.MIGRATIONS_FILE)
 
 # Настройка системного лог-файла в AppData
-LOG_FILE = os.path.join(config.LOGS_DIR, "parse_wiki_details.log")
+LOG_FILE = os.path.join(internal_config.LOGS_DIR, "parse_wiki_details.log")
 os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
 
 # [!] РЕЖИМ ЛОГИРОВАНИЯ
@@ -50,7 +51,7 @@ logging.basicConfig(
     encoding='utf-8'
 )
 
-BASE_WIKI_URL = config.BASE_WIKI_URL
+BASE_WIKI_URL = internal_config.BASE_WIKI_URL
 USER_EMAIL = local_settings.USER_EMAIL
 HEADERS = {'User-Agent': f'PrehistoricFaunaLibrary/2.0 (mailto:{USER_EMAIL})'}
 
@@ -318,7 +319,7 @@ class TaxonomyEngine:
 
     def fetch_lineage(self, genus_name, session):
         """Запрашивает цепочку предков напрямую через Template:Taxonomy/{genus_name}."""
-        url = f"{config.BASE_WIKI_URL}/wiki/Template:Taxonomy/{genus_name}"
+        url = f"{internal_config.BASE_WIKI_URL}/wiki/Template:Taxonomy/{genus_name}"
         for attempt in range(2):
             try:
                 resp = session.get(url, timeout=WIKI_TIMEOUT, allow_redirects=True)
@@ -450,6 +451,8 @@ def fetch_page_by_url(taxon_name, page_url, session, reports):
     """Скачивает страницу таксона (рода или вида) строго по готовому URL из target_pages.csv."""
     global total_bytes_downloaded
     retries = 0
+    last_reason = "unknown"
+
     while retries < 3:
         try:
             response = session.get(page_url, timeout=WIKI_TIMEOUT, allow_redirects=True)
@@ -458,7 +461,13 @@ def fetch_page_by_url(taxon_name, page_url, session, reports):
 
             if response.status_code == 429:
                 retries += 1
-                time.sleep(15)
+                wait = 15
+                retry_after = response.headers.get("Retry-After")
+                if retry_after and str(retry_after).strip().isdigit():
+                    wait = max(5, min(int(retry_after), 60))
+                last_reason = "HTTP 429 (rate limited)"
+                logging.warning(f"{taxon_name}: HTTP 429 (attempt {retries}/3), waiting {wait}s")
+                time.sleep(wait)
                 continue
 
             if response.status_code == 200:
@@ -472,12 +481,20 @@ def fetch_page_by_url(taxon_name, page_url, session, reports):
                         reports['no_infobox'].append(f"{taxon_name}: No infobox found")
                     return None, None
             else:
+                last_reason = f"HTTP {response.status_code}"
                 logging.warning(f"{taxon_name}: ERROR (HTTP {response.status_code} at {page_url})")
+                with data_lock:
+                    reports['fetch_errors'].append({"taxon": taxon_name, "url": page_url, "reason": last_reason})
                 return None, None
         except Exception as e:
             retries += 1
+            last_reason = f"{type(e).__name__}: {e}"
+            logging.warning(f"{taxon_name}: fetch error (attempt {retries}/3): {last_reason}")
             time.sleep(2)
 
+    logging.warning(f"{taxon_name}: ERROR (fetch failed after 3 attempts: {last_reason})")
+    with data_lock:
+        reports['fetch_errors'].append({"taxon": taxon_name, "url": page_url, "reason": last_reason})
     return None, None
 
 
@@ -821,7 +838,7 @@ class SpeciesDetailsExtractor:
 # ========================================================================
 
 geo_extractor = TemporalRangeExtractor(GEO_REF_CSV)
-taxonomy_engine = TaxonomyEngine(start_node=config.TAXONOMY_START_NODE)
+taxonomy_engine = TaxonomyEngine(start_node=internal_config.TAXONOMY_START_NODE)
 species_extractor = SpeciesDetailsExtractor(migrations_file_path=MIGRATIONS_FILE)
 
 
@@ -1079,7 +1096,8 @@ def start_mass_parsing():
     all_results = []
     reports = {
         'hist_notes': [], 'found_as': [], 'redirects': [], 'zero_species': [],
-        'no_infobox': [], 'duplicates': [], 'upgrades': [], 'out_of_class': [], 'taxonomy_errors': []
+        'no_infobox': [], 'duplicates': [], 'upgrades': [], 'out_of_class': [],
+        'taxonomy_errors': [], 'fetch_errors': []
     }
     
     session = requests.Session()
@@ -1114,6 +1132,25 @@ def start_mass_parsing():
                 sys.stdout.write(f"\rParsing... [{i}/{total}]")
                 sys.stdout.flush()
 
+    # Последовательный повтор страниц, которые не скачались (transient 429/timeout)
+    failed_fetches = list(reports['fetch_errors'])
+    if failed_fetches:
+        logging.warning(f"Retrying {len(failed_fetches)} failed page(s) sequentially...")
+        if not config.BRIEF_CONSOLE:
+            print(f"\nRetrying {len(failed_fetches)} failed page(s) sequentially...")
+        reports['fetch_errors'] = []
+        target_by_url = {item['url']: item for item in target_pages}
+        for err in failed_fetches:
+            item = target_by_url.get(err.get('url'))
+            if not item:
+                continue
+            logging.warning(f"Retry: {item['name']} ({item['url']})")
+            process_single_taxon(
+                item['name'], item['url'], item['status'],
+                session, all_results, reports
+            )
+            time.sleep(3)
+
     if not config.BRIEF_CONSOLE:
         print("\nParsing completed.")
     
@@ -1130,6 +1167,8 @@ def start_mass_parsing():
     # В консоль пишется ТОЛЬКО количество видов (без размера данных)
     if not config.BRIEF_CONSOLE:
         print(species_count_msg)
+        if reports['fetch_errors']:
+            print(f"[WARNING] Failed to fetch {len(reports['fetch_errors'])} page(s); see log.")
 
     # Сохраняем результаты
     save_to_csv(all_results, OUTPUT_FILE)
@@ -1146,6 +1185,7 @@ def start_mass_parsing():
         ('DATA UPGRADES', reports['upgrades']),
         ('DUPLICATES IGNORED', reports['duplicates']),
         ('TAXONOMY FETCH ERRORS', reports['taxonomy_errors']),
+        ('FETCH ERRORS (GAVE UP)', [f"{e['taxon']}: {e['reason']}" for e in reports['fetch_errors']]),
         ('ZERO SPECIES FOUND', reports['zero_species']),
         ('NO INFOBOX FOUND', reports['no_infobox'])
     ]

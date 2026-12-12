@@ -15,6 +15,7 @@ from bs4 import BeautifulSoup
 # Подключение корневой конфигурации PFL
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
+import internal_config
 import local_settings
 
 # ==============================================================================
@@ -29,12 +30,12 @@ FAST_CRAWL = False
 # ==============================================================================
 
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-TABLES_DIR = os.path.join(BASE_DIR, config.TABLES_DIR)
+TABLES_DIR = os.path.join(BASE_DIR, internal_config.TABLES_DIR)
 
 TARGET_PAGES_CSV = os.path.join(TABLES_DIR, "target_pages.csv")
-CUSTOM_LIST_PATH = os.path.join(BASE_DIR, config.CUSTOM_LISTS_DIR, config.CUSTOM_LIST_NAME)
+CUSTOM_LIST_PATH = os.path.join(BASE_DIR, internal_config.CUSTOM_LISTS_DIR, config.CUSTOM_LIST_NAME)
 
-LOG_FILE = os.path.join(config.LOGS_DIR, "fetch_taxa_list.log")
+LOG_FILE = os.path.join(internal_config.LOGS_DIR, "fetch_taxa_list.log")
 os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
 
 logger = logging.getLogger("fetch_taxa_list")
@@ -49,8 +50,8 @@ logger.addHandler(file_handler)
 USER_EMAIL = local_settings.USER_EMAIL
 HEADERS = {'User-Agent': f'PrehistoricFaunaLibraryCollector/2.0 (mailto:{USER_EMAIL})'}
 
-START_PAGE = config.WIKI_START_URL
-STOP_PAGE = config.WIKI_STOP_URL
+START_PAGE = internal_config.WIKI_START_URL
+STOP_PAGE = internal_config.WIKI_STOP_URL
 
 # Секции инфобокса, которые обрабатываются исключительно на страницах рода
 GENUS_ONLY_CHILD_HEADERS = ["type species", "type genus"]
@@ -94,7 +95,7 @@ def normalize_wiki_url(href):
     if any(slug.startswith(f"{ns}:") for ns in ["File", "Help", "Special", "Talk", "Template", "Category", "Wikipedia"]):
         return None
 
-    return urljoin(config.BASE_WIKI_URL, path)
+    return urljoin(internal_config.BASE_WIKI_URL, path)
 
 
 def clean_node_from_metadata(element):
@@ -130,7 +131,7 @@ def clean_node_from_metadata(element):
 class TaxonomyScopeValidator:
     """
     Отвечает за филогенетическую валидацию таксонов.
-    Проверяет, восходит ли таксон к опорному узлу config.TAXONOMY_START_NODE.
+    Проверяет, восходит ли таксон к опорному узлу internal_config.TAXONOMY_START_NODE.
     Изолирует посторонние группы (например, крокодиломорфа Smok при сборе динозавров).
     """
     def __init__(self, start_node):
@@ -179,9 +180,9 @@ class TaxonomyScopeValidator:
         taxo_a = infobox.find('a', href=re.compile(r'Template:Taxonomy/', re.I)) if infobox else None
         if taxo_a and taxo_a.get('href'):
             raw_href = taxo_a.get('href').split('#')[0]
-            taxo_url = urljoin(config.BASE_WIKI_URL, raw_href)
+            taxo_url = urljoin(internal_config.BASE_WIKI_URL, raw_href)
         else:
-            taxo_url = f"{config.BASE_WIKI_URL}/wiki/Template:Taxonomy/{taxon_name}"
+            taxo_url = f"{internal_config.BASE_WIKI_URL}/wiki/Template:Taxonomy/{taxon_name}"
 
         try:
             resp = session.get(taxo_url, timeout=10)
@@ -543,7 +544,7 @@ class TaxaTreeCrawler:
 
         taxon_to_check = parent_genus if parent_genus else actual_name
         if not self.validator.is_in_scope(taxon_to_check, session, infobox):
-            warnings.append(('WARNING', f"OUT OF SCOPE: {taxon_to_check} ({config.TAXONOMY_START_NODE} not in taxonomy)"))
+            warnings.append(('WARNING', f"OUT OF SCOPE: {taxon_to_check} ({internal_config.TAXONOMY_START_NODE} not in taxonomy)"))
             return 'OUT_OF_SCOPE', actual_name, final_url, None, [], warnings
 
         # 6. Извлечение дочерних элементов через Extraction Pipeline
@@ -633,6 +634,7 @@ class TaxaTreeCrawler:
                         next_tasks.append(('NO_LINK', item[1], None, None))
 
             if not config.BRIEF_CONSOLE:
+                self._progress_written = True
                 sys.stdout.write(f"\rDiscovered: [Genera: {len(self.discovered_genera)}] [Pages: {len(self.target_manifest)}]")
                 sys.stdout.flush()
 
@@ -754,7 +756,8 @@ class TaxaTreeCrawler:
                 self._dfs_crawl(root_name, self.start_url, session)
 
         if not config.BRIEF_CONSOLE:
-            print()
+            if getattr(self, "_progress_written", False):
+                print()
             print("Discovery completed.")
 
         # 1. Логируем завершение обнаружения на двух отдельных строках
@@ -794,7 +797,7 @@ class TaxaTreeCrawler:
 # ==============================================================================
 
 def main():
-    validator = TaxonomyScopeValidator(start_node=config.TAXONOMY_START_NODE)
+    validator = TaxonomyScopeValidator(start_node=internal_config.TAXONOMY_START_NODE)
     crawler = TaxaTreeCrawler(
         start_url=START_PAGE,
         stop_url=STOP_PAGE,

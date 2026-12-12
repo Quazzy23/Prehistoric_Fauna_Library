@@ -9,20 +9,21 @@ import logging
 import time
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
+import internal_config
 import local_settings
 
 # --- ПУТИ И НАСТРОЙКИ ---
-WIKI_URL = config.GEO_WIKI_URL
+WIKI_URL = internal_config.GEO_WIKI_URL
 USER_EMAIL = local_settings.USER_EMAIL
 HEADERS = {'User-Agent': f'PrehistoricFaunaLibraryCollector/1.0 (mailto:{USER_EMAIL})'}
 
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
 # [!] УНИФИКАЦИЯ: Используем TABLES_DIR из конфига
-GEO_OUTPUT_FILE = os.path.join(BASE_DIR, config.TABLES_DIR, "geochronology_ref.csv")
+GEO_OUTPUT_FILE = os.path.join(BASE_DIR, internal_config.TABLES_DIR, "geochronology_ref.csv")
 
 # Настройка логов
-LOG_FILE = os.path.join(config.LOGS_DIR, "fetch_geochronology.log")
+LOG_FILE = os.path.join(internal_config.LOGS_DIR, "fetch_geochronology.log")
 os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
 
 MISSING_VAL = "-"

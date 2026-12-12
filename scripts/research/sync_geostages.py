@@ -7,18 +7,19 @@ import time
 import logging
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
+import internal_config
 
 # --- ПУТИ К ФАЙЛАМ ---
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 # [!] УНИФИКАЦИЯ: Используем TABLES_DIR из конфига
-DATA_ROOT = os.path.join(BASE_DIR, config.TABLES_DIR)
+DATA_ROOT = os.path.join(BASE_DIR, internal_config.TABLES_DIR)
 
 GEO_CSV = os.path.join(DATA_ROOT, "geochronology_ref.csv")
 SOURCE_CSV = os.path.join(DATA_ROOT, "raw_fauna.csv")
 FINAL_CSV = os.path.join(DATA_ROOT, "final_fauna.csv")
 
 # Настройка логов
-LOG_FILE = os.path.join(config.LOGS_DIR, "sync_geostages.log")
+LOG_FILE = os.path.join(internal_config.LOGS_DIR, "sync_geostages.log")
 os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
 
 MISSING_VAL = "-"

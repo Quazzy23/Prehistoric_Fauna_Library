@@ -3,7 +3,8 @@ models/
 
 # 2. Локальные данные
 custom_lists/
-export/
+research_data/
+catalog/
 database/
 storage_mock/
 PFL_TestAssets/

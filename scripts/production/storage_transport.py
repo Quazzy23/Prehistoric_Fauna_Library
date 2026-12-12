@@ -37,7 +37,7 @@ def _silence_hf():
 # ============================ STORAGE BACKEND ============================
 # "local" -> storage_mock (быстрая локальная отладка)
 # "hf"    -> Hugging Face dataset (полная отладка)
-STORAGE_BACKEND = "hf"
+STORAGE_BACKEND = "local"
 HF_REPO_ID = "Quazzy/pfl-storage-debug"
 HF_REPO_TYPE = "dataset"
 HF_REVISION = "main"

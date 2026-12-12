@@ -8,20 +8,21 @@ import csv
 import json
 import logging
 import config
+import internal_config
 from datetime import datetime
 
 # --- ПУТИ ---
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
 # [!] УНИФИКАЦИЯ: Все пути теперь привязаны к config
-FINAL_CSV = os.path.join(BASE_DIR, config.TABLES_DIR, "final_fauna.csv")
-SNAPSHOT_DIR= os.path.join(BASE_DIR, config.SNAPSHOTS_DIR)
-DELETED_REGISTRY = os.path.join(BASE_DIR, config.DELETED_REGISTRY)
+FINAL_CSV = os.path.join(BASE_DIR, internal_config.TABLES_DIR, "final_fauna.csv")
+SNAPSHOT_DIR= os.path.join(BASE_DIR, internal_config.SNAPSHOTS_DIR)
+DELETED_REGISTRY = os.path.join(BASE_DIR, internal_config.DELETED_REGISTRY)
 # Берем путь к истории динамически из конфига
-HISTORY_FILE = os.path.join(BASE_DIR, config.HISTORY_FILE)
+HISTORY_FILE = os.path.join(BASE_DIR, internal_config.HISTORY_FILE)
 
 # Настройка логов (Берем путь строго из config.py)
-LOG_FILE = os.path.join(config.LOGS_DIR, "audit_tool.log")
+LOG_FILE = os.path.join(internal_config.LOGS_DIR, "audit_tool.log")
 os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
 
 # Настройка лога

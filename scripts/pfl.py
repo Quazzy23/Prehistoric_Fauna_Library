@@ -13,12 +13,13 @@ from tkinter import messagebox, ttk, filedialog
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 import config
+import internal_config
 import local_settings
 from production import storage_transport, asset_validator
 
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 MODELS_ROOT = os.path.join(BASE_DIR, "models", config.RESEARCH_MODE)
-CATALOG_PATH = os.path.join(BASE_DIR, config.MASTER_CATALOG)
+CATALOG_PATH = os.path.join(BASE_DIR, internal_config.MASTER_CATALOG)
 
 ctk.set_appearance_mode("Dark")
 ctk.set_default_color_theme("blue")
@@ -482,13 +483,7 @@ class PFLApp(ctk.CTk):
 
     def save_catalog(self):
         try:
-            with open(CATALOG_PATH, 'w', encoding='utf-8') as jf:
-                jf.write("[\n")
-                for i, entry in enumerate(self.catalog):
-                    line = json.dumps(entry, ensure_ascii=False)
-                    comma = "," if i < len(self.catalog) - 1 else ""
-                    jf.write(f"    {line}{comma}\n")
-                jf.write("]")
+            internal_config.write_catalog(CATALOG_PATH, self.catalog)
             return True
         except Exception as e:
             messagebox.showerror("Error", f"Failed to save catalog: {e}")

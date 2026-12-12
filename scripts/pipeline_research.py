@@ -9,11 +9,12 @@ from datetime import datetime
 # Добавляем текущую папку в пути, чтобы сразу подтянуть config.py
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 import config
+import internal_config
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 # [2] НАСТРОЙКА ЛОГОВ (Берем путь строго из config.py)
-LOGS_DIR = config.LOGS_DIR
+LOGS_DIR = internal_config.LOGS_DIR
 os.makedirs(LOGS_DIR, exist_ok=True)
 LOG_FILE = os.path.join(LOGS_DIR, "pipeline_research.log")
 
@@ -39,8 +40,9 @@ PIPELINE = [
     "fetch_geochronology.py",      # 2. Шкала ICS
     "parse_wiki_details.py",       # 3. Парсинг Википедии
     "sync_geostages.py",           # 5. Синхронизация времени
-    "audit_tool.py",               # 6. ФИНАЛЬНЫЙ ИНСПЕКТОР (Новое место)
-    "build_db.py"                  # 7. Заливка в SQLite
+    "audit_tool.py",               # 6. Аудит изменений
+    "build_catalog.py",            # 7. Мастер-каталог из research
+    "build_db.py"                  # 8. SQL-проекция из каталога
 ]
 
 def run_script(script_name):

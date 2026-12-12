@@ -9,21 +9,22 @@ sys.dont_write_bytecode = True
 # Подтягиваем конфиг
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.append(os.path.join(BASE_DIR, "scripts"))
-import config
+import internal_config
 from production import storage_transport
 
 # --- ПУТИ БЕРУТСЯ СТРОГО И ИСКЛЮЧИТЕЛЬНО ИЗ CONFIG.PY ---
-EXPORT_DIR = os.path.join(BASE_DIR, config.EXPORT_DIR)
+RESEARCH_DATA_DIR = os.path.join(BASE_DIR, internal_config.RESEARCH_DATA_DIR)
+CATALOG_DIR = os.path.join(BASE_DIR, internal_config.CATALOG_DIR)
 
-DB_DIR = os.path.join(BASE_DIR, config.DB_DIR)
-DB_FILE = os.path.join(DB_DIR, config.DB_NAME)
+DB_DIR = os.path.join(BASE_DIR, internal_config.DB_DIR)
+DB_FILE = os.path.join(DB_DIR, internal_config.DB_NAME)
 
 MODELS_ROOT = os.path.join(BASE_DIR, "models")
 STORAGE_MOCK_DIR = os.path.join(BASE_DIR, "storage_mock")
-LOGS_DIR = config.LOGS_DIR
+LOGS_DIR = internal_config.LOGS_DIR
 
 HISTORY_FILES = [
-    os.path.join(BASE_DIR, config.HISTORY_FILE)
+    os.path.join(BASE_DIR, internal_config.HISTORY_FILE)
 ]
 
 # ==============================================================================
@@ -98,7 +99,7 @@ def clean_db_tables(target_mode, db_path):
         remaining = [r[0] for r in cursor.fetchall()]
         conn.close()
 
-        if not remaining or (len(remaining) == 1 and remaining[0] == config.TABLE_GEOLOGY):
+        if not remaining or (len(remaining) == 1 and remaining[0] == internal_config.TABLE_GEOLOGY):
             silent_delete(os.path.dirname(db_path))
             
     except Exception as e:
@@ -112,9 +113,9 @@ def clean_db_tables(target_mode, db_path):
 def get_existing_research_modes():
     existing = set()
 
-    if os.path.exists(EXPORT_DIR):
-        for item in os.listdir(EXPORT_DIR):
-            p = os.path.join(EXPORT_DIR, item)
+    if os.path.exists(RESEARCH_DATA_DIR):
+        for item in os.listdir(RESEARCH_DATA_DIR):
+            p = os.path.join(RESEARCH_DATA_DIR, item)
             if os.path.isdir(p) and os.listdir(p):
                 existing.add(item)
 
@@ -122,7 +123,7 @@ def get_existing_research_modes():
         try:
             conn = sqlite3.connect(DB_FILE)
             cursor = conn.cursor()
-            cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name != ?", (config.TABLE_GEOLOGY,))
+            cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name != ?", (internal_config.TABLE_GEOLOGY,))
             for row in cursor.fetchall():
                 mode_clean = row[0].replace('_taxonomy', '')
                 existing.add(mode_clean)
@@ -134,11 +135,11 @@ def get_existing_research_modes():
 
 def get_existing_catalog_modes():
     existing = set()
-    if os.path.exists(EXPORT_DIR):
-        for item in os.listdir(EXPORT_DIR):
-            cat_file = os.path.join(EXPORT_DIR, item, "species_catalog.json")
-            if os.path.exists(cat_file):
-                existing.add(item)
+    if os.path.exists(CATALOG_DIR):
+        for item in os.listdir(CATALOG_DIR):
+            cat_file = os.path.join(CATALOG_DIR, item)
+            if os.path.isfile(cat_file) and item.lower().endswith(".json"):
+                existing.add(item[:-5])
     return sorted(list(existing))
 
 def get_existing_models_modes():
@@ -198,7 +199,7 @@ def run_research_cleanup():
         print("\nConfirm cleanup of logs and database cache? (y/n): ", end="")
         if input().lower() == 'y':
             print()
-            silent_delete(EXPORT_DIR)
+            silent_delete(RESEARCH_DATA_DIR)
             silent_delete(DB_DIR)
             clean_logs()
         return
@@ -213,13 +214,13 @@ def run_research_cleanup():
     print()
 
     if target == 'all':
-        silent_delete(EXPORT_DIR)
+        silent_delete(RESEARCH_DATA_DIR)
         silent_delete(DB_DIR)
         clean_logs()
     else:
-        silent_delete(os.path.join(EXPORT_DIR, target))
-        if os.path.exists(EXPORT_DIR) and not os.listdir(EXPORT_DIR):
-            silent_delete(EXPORT_DIR)
+        silent_delete(os.path.join(RESEARCH_DATA_DIR, target))
+        if os.path.exists(RESEARCH_DATA_DIR) and not os.listdir(RESEARCH_DATA_DIR):
+            silent_delete(RESEARCH_DATA_DIR)
 
         clean_db_tables(target, DB_FILE)
         clean_logs()
@@ -228,7 +229,7 @@ def run_research_cleanup():
 def run_catalog_cleanup():
     modes = get_existing_catalog_modes()
     if not modes:
-        print("\nNo species_catalog.json files found.")
+        print("\nNo catalog files found.")
         return
 
     target = select_from_existing("CATALOG CLEANUP", modes)
@@ -241,11 +242,17 @@ def run_catalog_cleanup():
     print()
 
     if target == 'all':
-        if os.path.exists(EXPORT_DIR):
-            for mode in os.listdir(EXPORT_DIR):
-                silent_delete(os.path.join(EXPORT_DIR, mode, "species_catalog.json"))
+        if os.path.exists(CATALOG_DIR):
+            for item in os.listdir(CATALOG_DIR):
+                p = os.path.join(CATALOG_DIR, item)
+                if os.path.isfile(p) and item.lower().endswith(".json"):
+                    silent_delete(p)
     else:
-        silent_delete(os.path.join(EXPORT_DIR, target, "species_catalog.json"))
+        silent_delete(os.path.join(CATALOG_DIR, f"{target}.json"))
+
+    # Если после очистки в catalog/ ничего не осталось — убираем и саму папку
+    if os.path.exists(CATALOG_DIR) and not os.listdir(CATALOG_DIR):
+        silent_delete(CATALOG_DIR)
 
 
 def run_models_cleanup():
@@ -320,6 +327,22 @@ def _hf_delete_all_files(api, repo_id, repo_type):
             print(f"error deleting '{f}': {e}")
 
 
+def hf_repo_has_data(repo_id, repo_type, token):
+    """True — в репозитории есть файлы кроме .gitattributes/.gitkeep; False — чисто; None — проверить не удалось."""
+    try:
+        from huggingface_hub import HfApi
+    except ImportError:
+        return None
+    try:
+        storage_transport._silence_hf()
+        api = HfApi(token=token)
+        files = api.list_repo_files(repo_id=repo_id, repo_type=repo_type)
+    except Exception as e:
+        print(f"warning: HF repo check failed ({e})")
+        return None
+    return any(f not in (".gitattributes", ".gitkeep") for f in files)
+
+
 def run_hf_repo_cleanup():
     repo_id = getattr(storage_transport, "HF_REPO_ID", "")
     repo_type = getattr(storage_transport, "HF_REPO_TYPE", "dataset")
@@ -378,6 +401,11 @@ def run_hf_repo_cleanup():
 # ==============================================================================
 
 def main():
+    hf_repo_id = getattr(storage_transport, "HF_REPO_ID", "")
+    hf_repo_type = getattr(storage_transport, "HF_REPO_TYPE", "dataset")
+    hf_has_data = None
+    hf_checked = False
+
     while True:
         research_modes = get_existing_research_modes()
         catalog_modes = get_existing_catalog_modes()
@@ -385,7 +413,10 @@ def main():
         has_hist = has_history_files()
         has_any_logs = has_logs()
         has_storage_mock = os.path.exists(STORAGE_MOCK_DIR)
-        hf_repo_id = getattr(storage_transport, "HF_REPO_ID", "")
+
+        if not hf_checked:
+            hf_has_data = hf_repo_has_data(hf_repo_id, hf_repo_type, storage_transport._hf_token()) if hf_repo_id else False
+            hf_checked = True
 
         menu_options = {}
 
@@ -405,7 +436,7 @@ def main():
         if has_storage_mock:
             menu_options['s'] = "Storage Mock Cleanup (storage_mock/)"
 
-        if hf_repo_id:
+        if hf_repo_id and hf_has_data is not False:
             menu_options['f'] = f"HF Repo Wipe     ({hf_repo_id})"
 
         print(f"\n=== PFL RESET ===")
@@ -434,6 +465,7 @@ def main():
                 run_storage_mock_cleanup()
             elif choice == 'f':
                 run_hf_repo_cleanup()
+                hf_checked = False
         else:
             print("Invalid option.")
 

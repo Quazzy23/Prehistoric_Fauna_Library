@@ -2,26 +2,29 @@ import sys
 sys.dont_write_bytecode = True
 
 import os
+import csv
 import json
-import sqlite3
+import re
 import logging
 
 # [1] ПОДГОТОВКА ПУТЕЙ И КОНФИГА
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
+import internal_config
 
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+DATA_ROOT = os.path.join(BASE_DIR, internal_config.TABLES_DIR)
 
-DB_PATH = os.path.join(BASE_DIR, config.DB_DIR, config.DB_NAME)
-CATALOG_PATH = os.path.join(BASE_DIR, config.MASTER_CATALOG)
-MIGRATIONS_FILE = os.path.join(BASE_DIR, config.MIGRATIONS_FILE)
+INPUT_CSV = os.path.join(DATA_ROOT, "final_fauna.csv")
+CATALOG_PATH = os.path.join(BASE_DIR, internal_config.MASTER_CATALOG)
+MIGRATIONS_FILE = os.path.join(BASE_DIR, internal_config.MIGRATIONS_FILE)
 
-LOG_FILE = os.path.join(config.LOGS_DIR, "sync_production.log")
+LOG_FILE = os.path.join(internal_config.LOGS_DIR, "build_catalog.log")
 os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
 
 
 def setup_logger():
-    logger = logging.getLogger("sync_production")
+    logger = logging.getLogger("build_catalog")
     logger.setLevel(logging.INFO)
     if logger.hasHandlers():
         logger.handlers.clear()
@@ -31,17 +34,24 @@ def setup_logger():
     return logger
 
 
+def clean(val):
+    s = str(val if val is not None else "").strip()
+    return "" if s == "-" else s
+
+
 def make_default_entry(genus, species):
     return {
         "asset_id": f"{genus}_{species}",
         "genus": genus,
         "species": species,
+        # production
         "m_status": "free",
         "stage": "skeletal",
         "claimed_by": "",
         "base_specimen": "",
         "scale_specimen": "",
         "length": None,
+        "volume": None,
         "mass": None,
         "skeletal_by": "",
         "mesh_by": "",
@@ -50,7 +60,17 @@ def make_default_entry(genus, species):
         "is_published": False,
         "asset_hash": "",
         "preview_hash": "",
-        "is_archived": False
+        "is_archived": False,
+        # research
+        "taxon_status": "",
+        "is_type": False,
+        "is_extant": "",
+        "clade": "",
+        "geo_stage": "",
+        "age_ma": "",
+        "author": "",
+        "year": None,
+        "source_genus": "",
     }
 
 
@@ -69,15 +89,14 @@ def normalize_entry(entry, genus, species):
 
     for key, default_val in defaults.items():
         if key not in entry or entry[key] is None:
-            if key not in ("length", "mass"):
+            if key not in ("length", "volume", "mass", "year"):
                 entry[key] = default_val
         elif key in ("m_status", "stage") and str(entry[key]).strip() in ("", "-"):
             entry[key] = default_val
 
-    if "length" not in entry:
-        entry["length"] = None
-    if "mass" not in entry:
-        entry["mass"] = None
+    for key in ("length", "volume", "mass", "year"):
+        if key not in entry:
+            entry[key] = None
 
     ordered = {}
     for key in defaults:
@@ -100,12 +119,7 @@ def load_json_safe(path, fallback):
 
 
 def find_migrated_entry(genus, species, migrations, old_catalog_dict, consumed_keys):
-    """
-    Ищет старую запись в каталоге через known_migrations.json.
-    Поддерживает:
-      - {"OldGenus species": "NewGenus"}
-      - {"OldGenus old_species": "NewGenus new_species"}
-    """
+    """Ищет старую запись в каталоге через known_migrations.json."""
     g_low = genus.lower()
     s_low = species.lower()
 
@@ -118,7 +132,7 @@ def find_migrated_entry(genus, species, migrations, old_catalog_dict, consumed_k
             continue
 
         old_parts = old_key.split()
-        val_parts = target_val.strip().split()
+        val_parts = str(target_val).strip().split()
         if len(old_parts) < 2 or not val_parts:
             continue
 
@@ -135,55 +149,62 @@ def find_migrated_entry(genus, species, migrations, old_catalog_dict, consumed_k
     return None, None
 
 
-def sync_production():
+def apply_research_fields(entry, row):
+    entry["taxon_status"] = clean(row.get("status"))
+    entry["is_type"] = clean(row.get("is_type")).lower() == "true"
+    entry["is_extant"] = clean(row.get("is_extant"))
+    entry["clade"] = clean(row.get("clade"))
+    entry["geo_stage"] = clean(row.get("stage"))
+    entry["age_ma"] = clean(row.get("age"))
+    entry["author"] = clean(row.get("author"))
+
+    y = re.search(r"\d{4}", str(row.get("year") or ""))
+    entry["year"] = int(y.group(0)) if y else None
+
+    entry["source_genus"] = clean(row.get("source_genus"))
+
+
+def build_catalog():
     logger = setup_logger()
-    logger.info("--- SCRIPT START: SYNC_PRODUCTION ---")
+    logger.info("--- SCRIPT START: BUILD_CATALOG ---")
+    logger.info("Configuration loaded successfully")
 
     if config.BRIEF_CONSOLE:
-        print("SYNC_PRODUCTION...", end=" ", flush=True)
+        print("BUILD_CATALOG...", end=" ", flush=True)
     else:
-        print("Starting script: SYNC_PRODUCTION")
-
-    if getattr(config, "USE_CUSTOM_LIST", False):
-        logger.info("Syncing in partial list mode (USE_CUSTOM_LIST=True)")
+        print("Starting script: BUILD_CATALOG")
 
     logger.info(f"Mode: {config.RESEARCH_MODE}")
-    logger.info(f"Opening database source: {os.path.abspath(DB_PATH)}")
 
-    if not os.path.exists(DB_PATH):
-        msg = f"Database not found: {DB_PATH}"
+    if not os.path.exists(INPUT_CSV):
+        msg = f"Research CSV not found: {INPUT_CSV}"
         logger.error(msg)
         print(f"[ERROR] {msg}")
         return False
 
-    # 1. Чтение видов напрямую из SQLite
+    logger.info(f"Opening research source: {os.path.abspath(INPUT_CSV)}")
+
+    if os.path.exists(CATALOG_PATH):
+        logger.info(f"Opening existing catalog: {os.path.abspath(CATALOG_PATH)}")
+    else:
+        logger.info(f"Existing catalog not found, will create: {os.path.abspath(CATALOG_PATH)}")
+
+    if os.path.exists(MIGRATIONS_FILE):
+        logger.info(f"Opening migrations: {os.path.abspath(MIGRATIONS_FILE)}")
+    else:
+        logger.info(f"Migrations file not found, starting empty: {os.path.abspath(MIGRATIONS_FILE)}")
+
     try:
-        conn = sqlite3.connect(DB_PATH)
-        cursor = conn.cursor()
-
-        cursor.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
-            (config.TABLE_SPECIES,)
-        )
-        if not cursor.fetchone():
-            conn.close()
-            msg = f"Table [{config.TABLE_SPECIES}] not found in {DB_PATH}. Run research pipeline first."
-            logger.error(msg)
-            print(f"[ERROR] {msg}")
-            return False
-
-        cursor.execute(f"SELECT genus, species FROM [{config.TABLE_SPECIES}] ORDER BY id")
-        db_rows = cursor.fetchall()
-        conn.close()
+        with open(INPUT_CSV, 'r', encoding='utf-8-sig') as f:
+            rows = list(csv.DictReader(f, delimiter=';'))
     except Exception as e:
-        msg = f"Database read error: {e}"
+        msg = f"Failed to read research CSV: {e}"
         logger.error(msg)
         print(f"[ERROR] {msg}")
         return False
 
-    logger.info(f"Detected {len(db_rows)} rows in table [{config.TABLE_SPECIES}]")
+    logger.info(f"Detected {len(rows)} research species records")
 
-    # 2. Загрузка существующего каталога и миграций
     old_catalog = load_json_safe(CATALOG_PATH, [])
     if not isinstance(old_catalog, list):
         old_catalog = []
@@ -192,10 +213,13 @@ def sync_production():
     if not isinstance(migrations, dict):
         migrations = {}
 
+    logger.info(f"Existing catalog entries: {len(old_catalog)}")
+    logger.info(f"Known migrations: {len(migrations)}")
+
     old_catalog_dict = {}
     for item in old_catalog:
-        g = str(item.get("genus", "")).strip()
-        s = str(item.get("species", "")).strip()
+        g = clean(item.get("genus"))
+        s = clean(item.get("species"))
         if g and s:
             old_catalog_dict[f"{g} {s}".lower()] = item
 
@@ -203,31 +227,19 @@ def sync_production():
     consumed_keys = set()
     seen_active = set()
 
-    stats = {
-        "total": 0,
-        "new": 0,
-        "migrated": 0,
-        "resurrected": 0,
-        "archived": 0,
-        "skipped": 0
-    }
+    stats = {"total": 0, "new": 0, "migrated": 0, "resurrected": 0, "archived": 0, "kept": 0, "skipped": 0}
 
-    total_rows = len(db_rows)
-    if not config.BRIEF_CONSOLE:
-        print(f"Total species in database: {total_rows}")
-
-    # 3. Синхронизация активных видов из БД
-    for i, (raw_genus, raw_species) in enumerate(db_rows, 1):
+    total_rows = len(rows)
+    for i, row in enumerate(rows, 1):
         if not config.BRIEF_CONSOLE:
-            sys.stdout.write(f"\rSyncing... [{i}/{total_rows}]")
+            sys.stdout.write(f"\rBuilding catalog... [{i}/{total_rows}]")
             sys.stdout.flush()
 
-        genus = str(raw_genus or "").strip().capitalize()
-        species = str(raw_species or "").strip().lower()
+        genus = clean(row.get("genus")).capitalize()
+        species = clean(row.get("species")).lower()
 
         if not genus or not species or species == "-":
             stats["skipped"] += 1
-            logger.warning(f"[SKIPPED] Invalid species record in DB: genus='{raw_genus}', species='{raw_species}'")
             continue
 
         key = f"{genus} {species}".lower()
@@ -241,9 +253,7 @@ def sync_production():
             if entry.get("is_archived", False):
                 entry["is_archived"] = False
                 stats["resurrected"] += 1
-                logger.warning(f"[RESURRECTED] {genus} {species} (production data restored)")
-            else:
-                logger.info(f"[OK] {genus} {species} | {entry.get('m_status', 'free')} | {entry.get('stage', 'skeletal')}")
+                logger.warning(f"[RESURRECTED] {genus} {species}")
         else:
             old_key, migrated_entry = find_migrated_entry(genus, species, migrations, old_catalog_dict, consumed_keys)
             if migrated_entry is not None:
@@ -255,44 +265,39 @@ def sync_production():
             else:
                 entry = make_default_entry(genus, species)
                 stats["new"] += 1
-                logger.info(f"[NEW] {genus} {species} | free | skeletal")
+                logger.info(f"[NEW] {genus} {species}")
 
-        clean_entry = normalize_entry(entry, genus, species)
-        new_catalog.append(clean_entry)
+        apply_research_fields(entry, row)
+        new_catalog.append(normalize_entry(entry, genus, species))
         stats["total"] += 1
 
-    # 4. Сохраняем пропавшие записи с флагом is_archived = True (только при полном прогоне)
-    if not getattr(config, "USE_CUSTOM_LIST", False):
-        for old_key, old_item in old_catalog_dict.items():
-            if old_key in consumed_keys:
-                continue
+    if not config.BRIEF_CONSOLE and total_rows:
+        print()
 
-            g = str(old_item.get("genus", "")).strip().capitalize()
-            s = str(old_item.get("species", "")).strip().lower()
-            if not g or not s:
-                continue
+    full_mode = not getattr(config, "USE_CUSTOM_LIST", False)
 
+    for old_key, old_item in old_catalog_dict.items():
+        if old_key in consumed_keys:
+            continue
+
+        g = clean(old_item.get("genus")).capitalize()
+        s = clean(old_item.get("species")).lower()
+        if not g or not s:
+            continue
+
+        if full_mode:
             was_archived = bool(old_item.get("is_archived", False))
             old_item["is_archived"] = True
-            clean_archived = normalize_entry(old_item, g, s)
-            new_catalog.append(clean_archived)
+            new_catalog.append(normalize_entry(old_item, g, s))
             stats["archived"] += 1
-
             if not was_archived:
-                logger.warning(f"[ARCHIVED] {g} {s} (missing in DB, metadata preserved)")
+                logger.warning(f"[ARCHIVED] {g} {s} (missing in research, metadata preserved)")
+        else:
+            new_catalog.append(normalize_entry(old_item, g, s))
+            stats["kept"] += 1
 
-    # 5. Атомарная запись species_catalog.json
     try:
-        os.makedirs(os.path.dirname(CATALOG_PATH), exist_ok=True)
-        tmp_path = f"{CATALOG_PATH}.tmp"
-        with open(tmp_path, 'w', encoding='utf-8') as jf:
-            jf.write("[\n")
-            for idx, item in enumerate(new_catalog):
-                line = json.dumps(item, ensure_ascii=False)
-                comma = "," if idx < len(new_catalog) - 1 else ""
-                jf.write(f"    {line}{comma}\n")
-            jf.write("]")
-        os.replace(tmp_path, CATALOG_PATH)
+        internal_config.write_catalog(CATALOG_PATH, new_catalog)
     except Exception as e:
         msg = f"Failed to save catalog JSON: {e}"
         logger.error(msg)
@@ -301,25 +306,32 @@ def sync_production():
 
     summary = (
         f"Active: {stats['total']}, New: {stats['new']}, Migrated: {stats['migrated']}, "
-        f"Resurrected: {stats['resurrected']}, Archived: {stats['archived']}"
+        f"Resurrected: {stats['resurrected']}, Archived: {stats['archived']}, Kept: {stats['kept']}"
     )
-    logger.info(f"Catalog synced. {summary}")
-    logger.info(f"Data saved to {os.path.abspath(CATALOG_PATH)}")
-    logger.info("--- SCRIPT END: SYNC_PRODUCTION ---")
+
+    logger.info("=== FINAL CATALOG REPORT ===")
+    logger.info(f"[1] NEW ({stats['new']})")
+    logger.info(f"[2] MIGRATED ({stats['migrated']})")
+    logger.info(f"[3] RESURRECTED ({stats['resurrected']})")
+    logger.info(f"[4] ARCHIVED ({stats['archived']})")
+    logger.info(f"[5] KEPT ({stats['kept']})")
+    logger.info(f"Active total: {stats['total']}")
+    logger.info(f"Catalog build completed. {summary}")
+    logger.info(f"Catalog saved to: {os.path.abspath(CATALOG_PATH)}")
+    logger.info("--- SCRIPT END: BUILD_CATALOG ---")
 
     if config.BRIEF_CONSOLE:
-        print(f"OK ({summary})")
+        print(f"Catalog saved ({stats['total']} species)")
     else:
-        print()
-        print("Production catalog sync completed.")
+        print("Catalog build completed.")
         print(summary)
-        print(f"Data saved to {os.path.abspath(CATALOG_PATH)}")
-        print("Script ended: SYNC_PRODUCTION")
+        print(f"Catalog saved to: {os.path.abspath(CATALOG_PATH)}")
+        print("Script ended: BUILD_CATALOG")
 
     return True
 
 
 if __name__ == "__main__":
-    ok = sync_production()
+    ok = build_catalog()
     if not ok:
         sys.exit(1)
