@@ -10,6 +10,7 @@ sys.dont_write_bytecode = True
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.append(os.path.join(BASE_DIR, "scripts"))
 import config
+from production import storage_transport
 
 # --- ПУТИ БЕРУТСЯ СТРОГО И ИСКЛЮЧИТЕЛЬНО ИЗ CONFIG.PY ---
 EXPORT_DIR = os.path.join(BASE_DIR, config.EXPORT_DIR)
@@ -18,6 +19,7 @@ DB_DIR = os.path.join(BASE_DIR, config.DB_DIR)
 DB_FILE = os.path.join(DB_DIR, config.DB_NAME)
 
 MODELS_ROOT = os.path.join(BASE_DIR, "models")
+STORAGE_MOCK_DIR = os.path.join(BASE_DIR, "storage_mock")
 LOGS_DIR = config.LOGS_DIR
 
 HISTORY_FILES = [
@@ -287,6 +289,90 @@ def run_history_cleanup():
         silent_delete(f)
 
 
+def run_storage_mock_cleanup():
+    if not os.path.exists(STORAGE_MOCK_DIR):
+        print("\nstorage_mock is already absent.")
+        return
+
+    print("\nConfirm STORAGE MOCK wipe (delete whole storage_mock/)? (y/n): ", end="")
+    if input().lower() != 'y':
+        return
+    print()
+    silent_delete(STORAGE_MOCK_DIR)
+
+
+def _hf_delete_all_files(api, repo_id, repo_type):
+    try:
+        files = api.list_repo_files(repo_id=repo_id, repo_type=repo_type)
+    except Exception as e:
+        print(f"error: list_repo_files failed ({e})")
+        return
+
+    if not files:
+        print("repository is already empty.")
+        return
+
+    for f in files:
+        try:
+            api.delete_file(path_in_repo=f, repo_id=repo_id, repo_type=repo_type)
+            print(f"deleted: {f}")
+        except Exception as e:
+            print(f"error deleting '{f}': {e}")
+
+
+def run_hf_repo_cleanup():
+    repo_id = getattr(storage_transport, "HF_REPO_ID", "")
+    repo_type = getattr(storage_transport, "HF_REPO_TYPE", "dataset")
+    if not repo_id:
+        print("\nHF repository is not configured.")
+        return
+
+    token = storage_transport._hf_token()
+
+    print(f"\nWARNING: repository '{repo_id}' ({repo_type}) will be DELETED and recreated empty.")
+    print("All files and the full commit history will be wiped. This cannot be undone.")
+    print("Type the repo id to confirm: ", end="")
+    if input().strip() != repo_id:
+        print("Cancelled.")
+        return
+
+    try:
+        from huggingface_hub import HfApi
+    except ImportError as e:
+        print(f"error: huggingface_hub is not installed ({e})")
+        return
+
+    api = HfApi(token=token)
+
+    private = True
+    try:
+        info = api.repo_info(repo_id=repo_id, repo_type=repo_type)
+        private = bool(getattr(info, "private", True))
+    except Exception as e:
+        print(f"warning: repo_info failed ({e}); assuming private=True")
+
+    try:
+        api.delete_repo(repo_id=repo_id, repo_type=repo_type)
+        print(f"deleted repository: {repo_id}")
+    except Exception as e:
+        print(f"error: delete_repo failed ({e})")
+        print("Falling back to file-by-file deletion (commit history will remain)...")
+        _hf_delete_all_files(api, repo_id, repo_type)
+        return
+
+    import time
+    for attempt in range(5):
+        try:
+            api.create_repo(repo_id=repo_id, repo_type=repo_type, private=private, exist_ok=False)
+            print(f"recreated empty repository: {repo_id} (private={private})")
+            return
+        except Exception as e:
+            if attempt == 4:
+                print(f"error: create_repo failed ({e})")
+            else:
+                time.sleep(2)
+
+
 # ==============================================================================
 # ТОЧКА ВХОДА (ДИНАМИЧЕСКОЕ ГЛАВНОЕ МЕНЮ)
 # ==============================================================================
@@ -298,6 +384,8 @@ def main():
         models_modes = get_existing_models_modes()
         has_hist = has_history_files()
         has_any_logs = has_logs()
+        has_storage_mock = os.path.exists(STORAGE_MOCK_DIR)
+        hf_repo_id = getattr(storage_transport, "HF_REPO_ID", "")
 
         menu_options = {}
 
@@ -313,6 +401,12 @@ def main():
 
         if has_hist:
             menu_options['h'] = "History Cleanup  (project_history.txt)"
+
+        if has_storage_mock:
+            menu_options['s'] = "Storage Mock Cleanup (storage_mock/)"
+
+        if hf_repo_id:
+            menu_options['f'] = f"HF Repo Wipe     ({hf_repo_id})"
 
         print(f"\n=== PFL RESET ===")
         if not menu_options:
@@ -336,6 +430,10 @@ def main():
                 run_models_cleanup()
             elif choice == 'h':
                 run_history_cleanup()
+            elif choice == 's':
+                run_storage_mock_cleanup()
+            elif choice == 'f':
+                run_hf_repo_cleanup()
         else:
             print("Invalid option.")
 

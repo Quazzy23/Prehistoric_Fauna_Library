@@ -156,6 +156,35 @@ def run_inspection():
         "action": ""
     })
 
+    # 1b. Обязательный дочерний объект Eyes (case-insensitive), привязан к Model
+    eyes_obj = next((o for o in bpy.data.objects if o.name.lower() == "eyes" and o != model_obj), None)
+    if not eyes_obj:
+        res["items"].append({
+            "name": "Eyes Object",
+            "status": "error",
+            "verdict": "Object 'Eyes' not found in scene",
+            "can_fix": False,
+            "action": ""
+        })
+        res["has_blockers"] = True
+    elif eyes_obj.parent != model_obj:
+        res["items"].append({
+            "name": "Eyes Object",
+            "status": "error",
+            "verdict": f"'{eyes_obj.name}' is not parented to '{model_obj.name}'",
+            "can_fix": False,
+            "action": ""
+        })
+        res["has_blockers"] = True
+    else:
+        res["items"].append({
+            "name": "Eyes Object",
+            "status": "ok",
+            "verdict": f"'{eyes_obj.name}' is a child of '{model_obj.name}'",
+            "can_fix": False,
+            "action": ""
+        })
+
     # 2. Проверка полигонажа (__MIN_TRIS__ <= tris <= __MAX_TRIS__)
     depsgraph = bpy.context.evaluated_depsgraph_get()
     eval_obj = model_obj.evaluated_get(depsgraph)
@@ -285,17 +314,14 @@ def run_inspection():
     )
 
     if not exact_empty and not wrong_skel_empty:
-        all_empties_dbg = [
-            f"{o.name}(hide={o.hide_get()}, path='{(o.data.filepath if o.data else None)}')"
-            for o in bpy.data.objects if o.type == 'EMPTY'
-        ]
         res["items"].append({
             "name": "Skeletal Ref",
-            "status": "warning",
-            "verdict": f"Not found '{expected_name}'. Empties: {', '.join(all_empties_dbg)}",
+            "status": "error",
+            "verdict": f"Not found '{expected_name}'",
             "can_fix": False,
             "action": ""
         })
+        res["has_blockers"] = True
     elif not exact_empty and wrong_skel_empty:
         wrong_name = wrong_skel_empty.data.filepath.replace("\\", "/").split("/")[-1]
         res["items"].append({
@@ -458,6 +484,7 @@ asset_id = "{asset_id}"
 
 valid_names = {{'model', asset_id.lower()}}
 model_obj = next((o for o in bpy.data.objects if o.type == 'MESH' and o.name.lower() in valid_names), None)
+eyes_obj = next((o for o in bpy.data.objects if o.name.lower() == "eyes" and o != model_obj), None)
 expected_skel_name = f"{{asset_id}}_skeletal.webp".lower()
 empty_ref = next(
     (o for o in bpy.data.objects
@@ -498,6 +525,8 @@ if model_obj:
 
         # 2. Белый список объектов, которые ИМЕЮТ ПРАВО жить в файле
         keep_objects = set([model_obj])
+        if eyes_obj:
+            keep_objects.add(eyes_obj)
         if empty_ref:
             keep_objects.add(empty_ref)
 

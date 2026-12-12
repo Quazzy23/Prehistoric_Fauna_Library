@@ -607,7 +607,7 @@ class SpeciesDetailsExtractor:
                     except:
                         pass
                 
-                if full_type_name not in m_data:
+                if m_data.get(full_type_name) != sc_genus:
                     m_data[full_type_name] = sc_genus
                     try:
                         os.makedirs(os.path.dirname(self.migrations_file), exist_ok=True)

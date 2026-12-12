@@ -6,6 +6,7 @@ custom_lists/
 export/
 database/
 storage_mock/
+PFL_TestAssets/
 __pycache__/
 
 # 3. Личные настройки и рабочее пространство
@@ -20,3 +21,6 @@ scripts/debug
 
 # 5. Заметки
 notes/
+
+# 6. Иснтрукции
+AGENTS.md

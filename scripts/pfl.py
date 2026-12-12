@@ -6,6 +6,7 @@ import json
 import zlib
 import struct
 import shutil
+import tempfile
 import tkinter as tk
 import customtkinter as ctk
 from tkinter import messagebox, ttk, filedialog
@@ -235,10 +236,12 @@ class MeshValidationDialog(ctk.CTkToplevel):
         self.report = asset_validator.inspect_mesh(self.local_dir, self.asset_id)
         self.metrics = self.report.get("metrics", {"length": None, "mass": None})
         has_blockers = self.report.get("has_blockers", False)
+        items = self.report.get("items", [])
+        has_fixable = any(it.get("can_fix", False) for it in items)
 
         icons = {"ok": "✅", "warning": "⚠️", "error": "❌"}
 
-        for item in self.report.get("items", []):
+        for item in items:
             st = item["status"]
             icon = icons.get(st, "🔘")
 
@@ -266,6 +269,11 @@ class MeshValidationDialog(ctk.CTkToplevel):
             self.btn_submit.configure(state="disabled", fg_color="#454545")
         else:
             self.btn_submit.configure(state="normal", fg_color="#2ea043")
+
+        if has_fixable:
+            self.btn_fix_all.configure(state="normal", fg_color="#3c3f41", hover_color="#505355")
+        else:
+            self.btn_fix_all.configure(state="disabled", fg_color="#454545")
 
     def do_fix(self, action_name):
         ok, msg = asset_validator.fix_mesh_issue(self.local_dir, self.asset_id, action_name)
@@ -404,7 +412,12 @@ class PFLApp(ctk.CTk):
 
         self.catalog = self.load_catalog()
         self.selected_item = None
-        self.current_filter = "mine"
+        has_mine = any(
+            not item.get("is_archived", False)
+            and str(item.get("claimed_by", "")).lower() == local_settings.USER_NAME.lower()
+            for item in self.catalog
+        )
+        self.current_filter = "mine" if has_mine else "free"
         self.current_stage = "all stages"
         self._search_after_id = None
 
@@ -501,7 +514,7 @@ class PFLApp(ctk.CTk):
             height=36
         )
         self.filter_seg.grid(row=0, column=0, sticky="ew", padx=12, pady=12)
-        self.filter_seg.set("Mine")
+        self.filter_seg.set(self.current_filter.capitalize())
 
         search_container = ctk.CTkFrame(left_frame, fg_color="transparent")
         search_container.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 8))
@@ -735,6 +748,12 @@ class PFLApp(ctk.CTk):
         full_name = f"{genus} {self.selected_item['species']}"
         target_dir = os.path.join(MODELS_ROOT, genus, full_name)
 
+        if self.selected_item['stage'].lower() == "skeletal":
+            self.log(f"[+] Claimed '{name}'. Skeletal stage: no local workspace created.")
+            self.refresh_list()
+            self.select_item(self.selected_item)
+            return
+
         ok, msg = storage_transport.pull_asset(self.selected_item['asset_id'], genus, target_dir)
         if not ok:
             messagebox.showwarning("Pull Warning", msg)
@@ -792,9 +811,12 @@ class PFLApp(ctk.CTk):
         genus = self.selected_item['genus'].capitalize()
         full_name = f"{genus} {self.selected_item['species']}"
         local_dir = os.path.join(MODELS_ROOT, genus, full_name)
+        pack_dir = local_dir
+        staging_dir = None
 
         if stage == "skeletal":
-            skeletal_dir = os.path.join(local_dir, "skeletal")
+            staging_dir = os.path.join(tempfile.gettempdir(), "PFL_skeletal_stage", self.selected_item['asset_id'])
+            skeletal_dir = os.path.join(staging_dir, "skeletal")
             existing_img = ""
             std_path = os.path.join(skeletal_dir, f"{self.selected_item['asset_id']}_skeletal.webp")
             if os.path.isfile(std_path):
@@ -820,6 +842,7 @@ class PFLApp(ctk.CTk):
             self.log(f"[i] {val_msg}")
             self.selected_item['base_specimen'] = base_spec.strip()
             self.selected_item['scale_specimen'] = scale_spec.strip() if scale_spec.strip() else base_spec.strip()
+            pack_dir = staging_dir
 
         elif stage == "mesh":
             val_dialog = MeshValidationDialog(self, local_dir, self.selected_item['asset_id'], name)
@@ -852,11 +875,17 @@ class PFLApp(ctk.CTk):
         if not messagebox.askyesno("Confirm Submit", f"Submit stage '{stage}' for '{name}' for review?"):
             return
 
-        ok, msg = storage_transport.push_asset(self.selected_item['asset_id'], genus, local_dir)
+        include_textures = stage in ("texture", "rig")
+        ok, msg = storage_transport.push_asset(
+            self.selected_item['asset_id'], genus, pack_dir, include_textures=include_textures
+        )
         if not ok:
             messagebox.showerror("Submit Failed", msg)
             self.log(f"[ERROR] Push failed for '{name}': {msg}")
             return
+
+        if stage == "skeletal" and staging_dir:
+            shutil.rmtree(staging_dir, ignore_errors=True)
 
         self.selected_item[f"{stage}_by"] = local_settings.USER_NAME
         self.selected_item['m_status'] = "review"
@@ -876,6 +905,7 @@ class PFLApp(ctk.CTk):
 
         genus = self.selected_item['genus'].capitalize()
         full_name = f"{genus} {self.selected_item['species']}"
+        stage = self.selected_item['stage'].lower()
         target_dir = os.path.join(MODELS_ROOT, genus, full_name)
 
         ok, msg = storage_transport.pull_asset(self.selected_item['asset_id'], genus, target_dir)
@@ -885,7 +915,6 @@ class PFLApp(ctk.CTk):
             return
 
         self.log(f"[+] Pulled '{full_name}' for curator review.")
-        stage = self.selected_item['stage'].lower()
         skel_file = os.path.join(target_dir, "skeletal", f"{self.selected_item['asset_id']}_skeletal.webp")
         try:
             if stage == "skeletal" and os.path.isfile(skel_file):

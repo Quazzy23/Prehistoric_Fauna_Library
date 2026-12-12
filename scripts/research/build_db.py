@@ -192,7 +192,7 @@ def build_database():
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 genus TEXT, species TEXT, is_type BOOLEAN, is_extant TEXT, status TEXT,
                 clade TEXT, stage TEXT, age_ma TEXT, author TEXT, year INTEGER,
-                base_specimen TEXT, scale_specimen TEXT, length REAL, mass REAL
+                base_specimen TEXT, scale_specimen TEXT, length REAL, volume REAL, mass REAL
             )""")
 
         # Таблица геохронологии (общая для всех, пересоздаем безопасно)
