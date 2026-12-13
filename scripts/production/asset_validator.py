@@ -121,6 +121,200 @@ def validate_skeletal(src_image_path, dest_skeletal_dir, asset_id):
 
 
 # ==============================================================================
+# ПЕРЕИМЕНОВАНИЕ АССЕТА (СМЕНА РОДА): ФАЙЛЫ + ВНУТРЕННОСТЬ .BLEND
+# ==============================================================================
+
+BLENDER_RENAME_ASSET_SCRIPT = r"""
+import bpy
+
+old_id = __OLD_ID__
+new_id = __NEW_ID__
+new_blend_path = __NEW_BLEND_PATH__
+
+
+def rename_value(value):
+    if not value:
+        return value
+    if old_id in value:
+        return value.replace(old_id, new_id)
+    if old_id.lower() in value.lower():
+        import re
+        return re.sub(re.escape(old_id), new_id, value, flags=re.IGNORECASE)
+    return value
+
+
+for collection_name in (
+    "objects", "meshes", "collections", "armatures", "images", "materials",
+    "actions", "node_groups", "curves", "cameras", "lights", "lattices",
+    "metaballs", "textures", "worlds",
+):
+    collection = getattr(bpy.data, collection_name, None)
+    if collection is None:
+        continue
+    for block in list(collection):
+        try:
+            if getattr(block, "name", ""):
+                block.name = rename_value(block.name)
+            filepath = getattr(block, "filepath", "")
+            if filepath:
+                block.filepath = rename_value(filepath)
+        except Exception:
+            pass
+
+
+def matches_asset_name(name, asset_id):
+    lowered = name.lower()
+    expected = asset_id.lower()
+    return lowered == expected or lowered.startswith(expected + ".")
+
+
+body = next(
+    (
+        o for o in bpy.data.objects
+        if o.type == 'MESH' and (
+            o.name.lower() == "model"
+            or matches_asset_name(o.name, old_id)
+            or matches_asset_name(o.name, new_id)
+        )
+    ),
+    None,
+)
+if body is not None:
+    body.name = new_id
+    if body.data is not None:
+        body.data.name = new_id
+
+groom = next(
+    (
+        o for o in bpy.data.objects
+        if o.type == 'MESH' and o is not body
+        and (
+            o.name.lower() == "groom"
+            or matches_asset_name(o.name, f"{old_id}_groom")
+            or matches_asset_name(o.name, f"{new_id}_groom")
+        )
+    ),
+    None,
+)
+if groom is not None:
+    groom.name = f"{new_id}_groom"
+    if groom.data is not None:
+        groom.data.name = f"{new_id}_groom"
+
+collection = bpy.data.collections.get(new_id) or bpy.data.collections.get(old_id)
+if collection is not None:
+    collection.name = new_id
+
+for obj in bpy.data.objects:
+    if obj.type == 'EMPTY' and obj.empty_display_type == 'IMAGE' and obj.data is not None:
+        image = obj.data
+        file_name = (image.filepath or "").replace("\\", "/").split("/")[-1]
+        if file_name.startswith(f"{old_id}_skeletal"):
+            obj.name = f"{new_id}_skeletal"
+            image.name = f"{new_id}_skeletal.webp"
+            image.filepath = f"//skeletal/{new_id}_skeletal.webp"
+
+for image in bpy.data.images:
+    filepath = (image.filepath or "").replace("\\", "/")
+    for key in ("base", "rough", "norm"):
+        if filepath.endswith(f"{old_id}_{key}.webp"):
+            image.name = f"{new_id}_{key}.webp"
+            image.filepath = f"//textures/{new_id}_{key}.webp"
+
+bpy.ops.wm.save_as_mainfile(filepath=new_blend_path, compress=False)
+"""
+
+
+def _rename_named_files(root_dir, old_asset_id, new_asset_id):
+    """Переименовывает файлы и папки, в имени которых встречается старый asset_id."""
+    for current_root, dirnames, filenames in os.walk(root_dir, topdown=False):
+        for filename in filenames:
+            if old_asset_id not in filename:
+                continue
+            src = os.path.join(current_root, filename)
+            dst = os.path.join(current_root, filename.replace(old_asset_id, new_asset_id))
+            if src == dst:
+                continue
+            if os.path.exists(dst):
+                os.remove(dst)
+            os.replace(src, dst)
+
+        for dirname in dirnames:
+            if old_asset_id not in dirname:
+                continue
+            src = os.path.join(current_root, dirname)
+            dst = os.path.join(current_root, dirname.replace(old_asset_id, new_asset_id))
+            if os.path.exists(dst):
+                shutil.rmtree(dst)
+            os.replace(src, dst)
+
+
+def rename_asset_identity(local_model_dir, old_asset_id, new_asset_id):
+    """
+    Переименовывает распакованный ассет при смене рода:
+    - .blend-файл на новый asset_id;
+    - объект меша, mesh-дату, коллекцию, Groom, скелетный референс и пути текстур внутри .blend;
+    - файлы skeletal/, textures/ и прочие, сформированные из старого asset_id.
+    """
+    if not os.path.isdir(local_model_dir):
+        return False, f"Asset directory not found: {local_model_dir}"
+
+    old_asset_id = str(old_asset_id or "").strip()
+    new_asset_id = str(new_asset_id or "").strip()
+    if not old_asset_id or not new_asset_id:
+        return False, "Asset ids must not be empty"
+    if old_asset_id == new_asset_id:
+        return True, "Asset id unchanged"
+
+    blend_files = [
+        f for f in os.listdir(local_model_dir)
+        if f.lower().endswith(".blend") and os.path.isfile(os.path.join(local_model_dir, f))
+    ]
+
+    if blend_files:
+        old_blend_name = next((f for f in blend_files if old_asset_id in f), blend_files[0])
+        old_blend_path = os.path.join(local_model_dir, old_blend_name)
+        new_blend_path = os.path.join(local_model_dir, f"{new_asset_id}.blend")
+        blender_exe = getattr(local_settings, "BLENDER_PATH", "")
+
+        script = (
+            BLENDER_RENAME_ASSET_SCRIPT
+            .replace("__OLD_ID__", repr(old_asset_id))
+            .replace("__NEW_ID__", repr(new_asset_id))
+            .replace("__NEW_BLEND_PATH__", repr(os.path.abspath(new_blend_path).replace("\\", "/")))
+        )
+
+        try:
+            result = subprocess.run(
+                [blender_exe, "-b", old_blend_path, "--python-expr", script],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+        except Exception as e:
+            return False, f"Blender rename failed: {e}"
+
+        if result.returncode != 0:
+            details = (result.stderr or result.stdout or "").strip()
+            return False, f"Blender rename failed: {details[-500:]}"
+        if not os.path.exists(new_blend_path):
+            details = (result.stderr or result.stdout or "").strip()
+            return False, f"Blender did not produce {os.path.basename(new_blend_path)}: {details[-300:]}"
+
+        if os.path.abspath(old_blend_path) != os.path.abspath(new_blend_path) and os.path.exists(old_blend_path):
+            os.remove(old_blend_path)
+
+        for n in range(1, 6):
+            bak = f"{new_blend_path}{n}"
+            if os.path.exists(bak):
+                try:
+                    os.remove(bak)
+                except Exception:
+                    pass
+
+    _rename_named_files(local_model_dir, old_asset_id, new_asset_id)
+    return True, f"Asset renamed: {old_asset_id} -> {new_asset_id}"
+
+
+# ==============================================================================
 # ПРЕДПОЛЕТНАЯ ВАЛИДАЦИЯ ЭТАПА MESH
 # ==============================================================================
 
@@ -131,7 +325,7 @@ def run_inspection():
     res = {
         "items": [],
         "has_blockers": False,
-        "metrics": {"length": None, "mass": None}
+        "metrics": {"length": None, "mass": None, "volume": None}
     }
 
     # 1. Поиск объекта Model (или уже стандартизированного asset_id)
@@ -375,21 +569,24 @@ def run_inspection():
     else:
         spine_len = next((c.length for c in settings.curves if c.name.lower() == "spine"), 0.0)
         tot_mass = settings.total_mass
+        tot_volume = settings.total_volume
         err_pct = settings.volume_error_pct
 
-        if tot_mass > 0 and spine_len > 0 and err_pct <= 5.0:
+        if tot_mass > 0 and tot_volume > 0 and spine_len > 0 and err_pct <= 5.0:
             res["items"].append({
                 "name": "BioMass Data", 
                 "status": "ok", 
-                "verdict": f"Mass: {tot_mass:,.1f} kg | Spine: {spine_len:.2f} m | Err: {err_pct:.1f}%", 
+                "verdict": f"Mass: {tot_mass:,.1f} kg | Volume: {tot_volume:,.3f} m3 | Spine: {spine_len:.2f} m | Err: {err_pct:.1f}%", 
                 "can_fix": False, 
                 "action": ""
             })
             res["metrics"]["length"] = round(spine_len, 3)
             res["metrics"]["mass"] = round(tot_mass, 1)
+            res["metrics"]["volume"] = round(tot_volume, 6)
         else:
             reasons = []
             if tot_mass <= 0: reasons.append("mass is 0")
+            if tot_volume <= 0: reasons.append("volume is 0")
             if spine_len <= 0: reasons.append("no 'Spine' curve")
             if err_pct > 5.0: reasons.append(f"error {err_pct:.1f}% > 5%")
             res["items"].append({
@@ -415,13 +612,13 @@ def inspect_mesh(local_model_dir, asset_id=""):
         return {
             "has_blockers": True,
             "items": [{"name": "Blend File", "status": "error", "verdict": "No .blend file found in folder", "can_fix": False, "action": ""}],
-            "metrics": {"length": None, "mass": None}
+            "metrics": {"length": None, "mass": None, "volume": None}
         }
     if len(blend_files) > 1:
         return {
             "has_blockers": True,
             "items": [{"name": "Blend File", "status": "error", "verdict": f"Multiple .blend files found ({len(blend_files)}). Leave strictly one", "can_fix": False, "action": ""}],
-            "metrics": {"length": None, "mass": None}
+            "metrics": {"length": None, "mass": None, "volume": None}
         }
 
     blend_path = os.path.join(local_model_dir, blend_files[0])
@@ -430,7 +627,7 @@ def inspect_mesh(local_model_dir, asset_id=""):
         return {
             "has_blockers": True,
             "items": [{"name": "Blender Executable", "status": "error", "verdict": f"BLENDER_PATH invalid: {blender_exe}", "can_fix": False, "action": ""}],
-            "metrics": {"length": None, "mass": None}
+            "metrics": {"length": None, "mass": None, "volume": None}
         }
 
     script_code = (
@@ -462,7 +659,7 @@ def inspect_mesh(local_model_dir, asset_id=""):
     return {
         "has_blockers": True,
         "items": [{"name": "Inspection", "status": "error", "verdict": f"Failed to parse report: {proc.stderr or proc.stdout}", "can_fix": False, "action": ""}],
-        "metrics": {"length": None, "mass": None}
+        "metrics": {"length": None, "mass": None, "volume": None}
     }
 
 

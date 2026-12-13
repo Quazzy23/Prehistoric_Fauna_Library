@@ -193,7 +193,7 @@ class MeshValidationDialog(ctk.CTkToplevel):
         self.grab_set()
 
         self.confirmed = False
-        self.metrics = {"length": None, "mass": None}
+        self.metrics = {"length": None, "mass": None, "volume": None}
 
         self.configure(fg_color="#232323")
         self.update_idletasks()
@@ -235,7 +235,7 @@ class MeshValidationDialog(ctk.CTkToplevel):
 
         # Запуск инспекции
         self.report = asset_validator.inspect_mesh(self.local_dir, self.asset_id)
-        self.metrics = self.report.get("metrics", {"length": None, "mass": None})
+        self.metrics = self.report.get("metrics", {"length": None, "mass": None, "volume": None})
         has_blockers = self.report.get("has_blockers", False)
         items = self.report.get("items", [])
         has_fixable = any(it.get("can_fix", False) for it in items)
@@ -710,6 +710,7 @@ class PFLApp(ctk.CTk):
             f"Base Spec:   {item.get('base_specimen') or '-'}\n"
             f"Scale Spec:  {item.get('scale_specimen') or '-'}\n"
             f"Length:      {str(item.get('length')) + ' m' if item.get('length') else '-'}\n"
+            f"Volume:      {str(item.get('volume')) + ' m3' if item.get('volume') else '-'}\n"
             f"Mass:        {str(item.get('mass')) + ' kg' if item.get('mass') else '-'}\n"
             f"\n"
             f"Skeletal By: {fmt_credit(item.get('skeletal_by'))}\n"
@@ -848,13 +849,16 @@ class PFLApp(ctk.CTk):
             # Автоматически забираем проверенные метрики из .blend
             extracted_length = val_dialog.metrics.get("length")
             extracted_mass = val_dialog.metrics.get("mass")
+            extracted_volume = val_dialog.metrics.get("volume")
 
             if extracted_length is not None:
                 self.selected_item['length'] = extracted_length
             if extracted_mass is not None:
                 self.selected_item['mass'] = extracted_mass
+            if extracted_volume is not None:
+                self.selected_item['volume'] = extracted_volume
 
-            self.log(f"[i] Extracted from .blend: Length {extracted_length} m, Mass {extracted_mass} kg")
+            self.log(f"[i] Extracted from .blend: Length {extracted_length} m, Mass {extracted_mass} kg, Volume {extracted_volume} m3")
 
         elif stage == "texture":
             tex_dialog = TextureValidationDialog(self, local_dir, self.selected_item['asset_id'], name)
@@ -947,10 +951,21 @@ class PFLApp(ctk.CTk):
             self.selected_item[credit_key] = f"{author_val} [{local_settings.USER_NAME}]"
 
         if next_stage == "finished":
+            hashes = storage_transport.get_stored_hashes(
+                self.selected_item['asset_id'], self.selected_item['genus'].capitalize()
+            )
+            self.selected_item['asset_hash'] = hashes["asset_hash"]
+            self.selected_item['preview_hash'] = hashes["preview_hash"]
             self.selected_item['m_status'] = "finished"
             self.selected_item['stage'] = "finished"
             self.selected_item['is_published'] = True
             self.log(f"[+] '{name}' is fully completed and published.")
+            self.log(
+                f"[i] Hashes: asset {hashes['asset_hash'][:12] or '-'} / "
+                f"preview {hashes['preview_hash'][:12] or '-'}"
+            )
+            if not hashes["asset_hash"] or not hashes["preview_hash"]:
+                self.log("[WARNING] Stored archive/preview missing, hash left empty.")
         else:
             self.selected_item['m_status'] = "free"
             self.selected_item['stage'] = next_stage

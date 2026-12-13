@@ -15,9 +15,7 @@ scripts/local_settings.py
 *.code-workspace
 project_history.txt
 
-# 4. Скрипты обслуживания и дебаг
-scripts/maintenance/*
-!scripts/maintenance/reset_system.py
+# 4. Скрипты дебаг
 scripts/debug
 
 # 5. Заметки
