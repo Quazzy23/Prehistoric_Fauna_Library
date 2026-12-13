@@ -87,6 +87,44 @@ WIKI_SETTINGS = {
     },
 }
 
+# НАСТРОЙКИ ИСТОЧНИКА PALEOFIL (PALEOFIL.COM)
+PALEOFIL_BASE_URL = "http://www.paleofile.com/"
+PALEOFIL_TAXALIST_PAGE = "Buttons/Taxalist.asp"
+PALEOFIL_SETTINGS = {
+    "dinosaurs": {
+        "list_pages": [
+            "Lists/Dinosaurlists/Theropodlist.asp",
+            "Lists/Dinosaurlists/Sauropoda.asp",
+            "Lists/Dinosaurlists/Ornithopodalist.asp",
+            "Lists/Dinosaurlists/Armorlist.asp",
+            "Lists/Dinosaurlists/Aves.asp",
+        ],
+        "dir_order": [
+            "Dinosaurs/Theropods/",
+            "Dinosaurs/Ornithopods/",
+            "Dinosaurs/Sauropoda/",
+            "Dinosaurs/Aves/",
+            "Dinosaurs/Sauropoda/Armor/",
+            "Dinosaurs/Armor/",
+        ],
+        "link_markers": ["/Dinosaurs/"],
+    },
+}
+
+# ПРАВИЛА РАЗБОРА PALEOFIL: какие поля забирать и где они заканчиваются.
+PALEOFIL_FIELD_KEY_TO_LABELS = {
+    "holotype": ["Holotype"],
+    "horizon": ["Horizon"],
+    "locality": ["Locality", "Localitiy"],
+}
+
+PALEOFIL_FIELD_BOUNDARY_LABELS = [
+    "Holotype", "Locality", "Localitiy",
+    "Horizon", "Biostratigraphy", "Age", "Material", "Note", "Etymology",
+    "Referred material", "Referred matrial", "Referred materials",
+    "Referred mat.", "Taphonomy", "Discussion", "Comments", "Species", "Genus",
+]
+
 # НАСТРОЙКИ БАЗЫ ДАННЫХ (DATABASE)
 DB_DIR = "database"
 DB_NAME = "prehistoric_library.sqlite"
@@ -158,12 +196,13 @@ MIGRATIONS_FILE = _mode_values["MIGRATIONS_FILE"]
 
 # ========================================================================
 # МАСТЕР-КАТАЛОГ: ПОРЯДОК ПОЛЕЙ И АТОМАРНАЯ ЗАПИСЬ
-# На запись — пять логических строк:
+# На запись — шесть логических строк:
 #   1) identity (asset_id / genus / species)
 #   2) research-поля
-#   3) образцы и замеры (base_specimen / scale_specimen / length / volume / mass)
-#   4) производство (статус, этап, авторы этапов, публикация, архив)
-#   5) хэши (asset_hash / preview_hash)
+#   3) Paleofile-поля (holotype / horizon / locality)
+#   4) образцы и замеры (base_specimen / scale_specimen / length / volume / mass)
+#   5) производство (статус, этап, авторы этапов, публикация, архив)
+#   6) хэши (asset_hash / preview_hash)
 # ========================================================================
 
 CATALOG_IDENTITY_FIELDS = ["asset_id", "genus", "species"]
@@ -172,6 +211,8 @@ CATALOG_RESEARCH_FIELDS = [
     "taxon_status", "is_type", "is_extant", "clade",
     "geo_stage", "age_ma", "author", "year", "source_genus",
 ]
+
+CATALOG_PALEOFIL_FIELDS = ["holotype", "horizon", "locality"]
 
 CATALOG_SPECIMEN_FIELDS = [
     "base_specimen", "scale_specimen", "length", "volume", "mass",
@@ -187,9 +228,13 @@ CATALOG_HASH_FIELDS = ["asset_hash", "preview_hash"]
 
 
 def order_catalog_entry(entry):
-    """Возвращает запись: identity → research → specimen → production → hashes → extras."""
+    """Возвращает запись: identity → research → paleofile → specimen → production → hashes → extras."""
     ordered = {}
-    for key in CATALOG_IDENTITY_FIELDS + CATALOG_RESEARCH_FIELDS + CATALOG_SPECIMEN_FIELDS + CATALOG_PRODUCTION_FIELDS + CATALOG_HASH_FIELDS:
+    all_fields = (
+        CATALOG_IDENTITY_FIELDS + CATALOG_RESEARCH_FIELDS + CATALOG_PALEOFIL_FIELDS
+        + CATALOG_SPECIMEN_FIELDS + CATALOG_PRODUCTION_FIELDS + CATALOG_HASH_FIELDS
+    )
+    for key in all_fields:
         if key in entry:
             ordered[key] = entry[key]
     for key, val in entry.items():
@@ -215,13 +260,14 @@ def write_catalog(path, catalog):
     for idx, entry in enumerate(entries):
         identity = {k: entry[k] for k in CATALOG_IDENTITY_FIELDS if k in entry}
         research = {k: entry[k] for k in CATALOG_RESEARCH_FIELDS if k in entry}
+        paleofile = {k: entry[k] for k in CATALOG_PALEOFIL_FIELDS if k in entry}
         specimen = {k: entry[k] for k in CATALOG_SPECIMEN_FIELDS if k in entry}
         production = {k: entry[k] for k in CATALOG_PRODUCTION_FIELDS if k in entry}
         hashes = {k: entry[k] for k in CATALOG_HASH_FIELDS if k in entry}
         extras = {
             k: v for k, v in entry.items()
-            if k not in identity and k not in research and k not in specimen
-            and k not in production and k not in hashes
+            if k not in identity and k not in research and k not in paleofile
+            and k not in specimen and k not in production and k not in hashes
         }
         if extras:
             production.update(extras)
@@ -229,6 +275,7 @@ def write_catalog(path, catalog):
         groups = [g for g in (
             _catalog_kv_line(identity),
             _catalog_kv_line(research),
+            _catalog_kv_line(paleofile),
             _catalog_kv_line(specimen),
             _catalog_kv_line(production),
             _catalog_kv_line(hashes),

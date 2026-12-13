@@ -15,9 +15,11 @@ from concurrent.futures import ThreadPoolExecutor
 
 # Подтягиваем конфигурацию проекта
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 import config
 import internal_config
 import local_settings
+from migration_utils import same_epithet_base, has_valid_meta
 
 # --- ПУТИ И НАСТРОЙКИ ---
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -439,6 +441,8 @@ class TaxonomyEngine:
                     for unit, data in sorted(self.taxon_cache.items()):
                         writer.writerow([unit, data['source']] + data['path'])
             logging.info(f"Taxonomic tree saved to: {os.path.abspath(filepath)}")
+            if not config.BRIEF_CONSOLE:
+                print(f"Taxonomic tree saved to: {os.path.abspath(filepath)}")
         except Exception as e:
             logging.error(f"Could not save taxonomic tree: {e}")
 
@@ -592,48 +596,159 @@ class SpeciesDetailsExtractor:
             return 'extinct'
         return 'extant' if genus_is_extant else 'extinct'
 
-    def check_migrations(self, type_species_element, sc_genus, reports):
+    def check_migrations(self, type_species_element, sc_genus):
         """
         Проверяет ТОЛЬКО блок Type species:
         Сравнивает род из Type species с родом из строки 'Genus:' (Scientific classification).
-        Если не совпадают -> пишет в known_migrations.json.
+        Если не совпадают -> возвращает кандидата на миграцию типового вида.
+        Итоговое имя резолвится позже (finalize_migrations) по списку видов страницы.
         """
         if not type_species_element or not sc_genus or sc_genus == MISSING_VAL:
-            return
+            return None
 
         # Ищем название типового вида в курсиве (например, "Elephas americanus" или "Cariama cristata")
         name_tag = type_species_element.find(class_='binomial') or type_species_element.find(['i', 'em'])
         if not name_tag:
-            return
+            return None
 
         full_type_name = clean_text(name_tag.get_text(strip=True))
-        parts = full_type_name.split()
-        if len(parts) < 2:
-            return
+        tokens = [t.strip(" ,.;:()[]") for t in full_type_name.split()]
+        tokens = [t for t in tokens if t]
+        if len(tokens) < 2:
+            return None
 
-        type_genus = parts[0]  # Род из типового вида (например, "Elephas")
+        old_genus = tokens[0]
+        old_species = next((t.lower() for t in tokens[1:] if t[0].islower()), tokens[-1].lower())
 
         # [!] СРАВНЕНИЕ: род из Type species против рода из Scientific classification (Genus:)
-        if type_genus.lower() != sc_genus.lower() and type_genus[0].isupper():
-            with self.lock:
+        if old_genus.lower() == sc_genus.lower() or not old_genus[0].isupper():
+            return None
+
+        author, year = self.extract_author_and_year(type_species_element, old_genus, old_species)
+        return {
+            "old_full": f"{old_genus} {old_species}",
+            "old_species": old_species,
+            "new_genus": sc_genus,
+            "author": author,
+            "year": year,
+        }
+
+    def resolve_migration_species(self, candidate, audit_buffer):
+        """
+        Резолвит новый видовой эпитет по видам, распарсенным на этой странице.
+        Учитывает, что строка Type species сама попадает в список видов
+        со старым эпитетом, поэтому предпочитает комбинацию с другим окончанием.
+        """
+        old_species = candidate["old_species"]
+        new_genus_low = candidate["new_genus"].strip().lower()
+        old_author = str(candidate.get("author") or MISSING_VAL).strip()
+        old_year = str(candidate.get("year") or MISSING_VAL).strip()
+        valid_meta = has_valid_meta(old_author) and has_valid_meta(old_year)
+
+        base_matches = []
+        for entry in audit_buffer:
+            if not isinstance(entry, dict) or entry.get("type") != "MAIN":
+                continue
+            if str(entry.get("genus", "")).strip().lower() != new_genus_low:
+                continue
+            if not same_epithet_base(old_species, entry.get("species", "")):
+                continue
+            base_matches.append(entry)
+
+        if valid_meta:
+            meta_matches = [
+                entry for entry in base_matches
+                if str(entry.get("author", "")).strip().lower() == old_author.lower()
+                and str(entry.get("year", "")).strip() == old_year
+            ]
+        else:
+            meta_matches = []
+
+        pool = meta_matches or base_matches
+        # Предпочитаем реальную новую комбинацию (эпитет отличается от старого)
+        for entry in pool:
+            species = str(entry.get("species", "")).lower()
+            if species != old_species:
+                return species
+        if pool:
+            return str(pool[0].get("species", "")).lower()
+        return old_species
+
+    def record_migration(self, old_full, target_full, reports):
+        """Пишет миграцию в known_migrations.json: old full name -> new full binomial."""
+        with self.lock:
+            m_data = {}
+            if os.path.exists(self.migrations_file):
+                try:
+                    with open(self.migrations_file, 'r', encoding='utf-8') as f:
+                        m_data = json.load(f)
+                except Exception:
+                    m_data = {}
+            if not isinstance(m_data, dict):
                 m_data = {}
-                if os.path.exists(self.migrations_file):
-                    try:
-                        with open(self.migrations_file, 'r', encoding='utf-8') as f:
-                            m_data = json.load(f)
-                    except:
-                        pass
-                
-                if m_data.get(full_type_name) != sc_genus:
-                    m_data[full_type_name] = sc_genus
-                    try:
-                        os.makedirs(os.path.dirname(self.migrations_file), exist_ok=True)
-                        with open(self.migrations_file, 'w', encoding='utf-8') as f:
-                            json.dump(m_data, f, indent=2, ensure_ascii=False)
-                        with data_lock:
-                            reports['hist_notes'].append(f"{full_type_name} -> {sc_genus}")
-                    except Exception as e:
-                        logging.error(f"Failed to write migration file: {e}")
+
+            if m_data.get(old_full) != target_full:
+                m_data[old_full] = target_full
+                try:
+                    os.makedirs(os.path.dirname(self.migrations_file), exist_ok=True)
+                    with open(self.migrations_file, 'w', encoding='utf-8') as f:
+                        json.dump(m_data, f, indent=2, ensure_ascii=False)
+                    with data_lock:
+                        reports['hist_notes'].append(f"{old_full} -> {target_full}")
+                except Exception as e:
+                    logging.error(f"Failed to write migration file: {e}")
+
+    def finalize_migrations(self, pending, true_genus, clade, age, stage,
+                            seen_species, all_results, audit_buffer, reports):
+        """
+        Резолвит миграции типовых видов страницы.
+        Базионим не добавляется как есть; но если корректной комбинации
+        (page genus + новый эпитет) нет в списке видов, она добавляется,
+        чтобы монотипные роды не терялись.
+        """
+        for entry in pending:
+            candidate = entry["candidate"]
+            new_species = str(self.resolve_migration_species(candidate, audit_buffer)).lower()
+            target_full = f"{candidate['new_genus']} {new_species}"
+            self.record_migration(candidate["old_full"], target_full, reports)
+
+            info = entry.get("info")
+            if not info or not new_species or new_species == MISSING_VAL:
+                continue
+
+            info["genus"] = true_genus
+            info["species"] = new_species
+
+            if new_species in seen_species:
+                self.add_species_to_results(all_results, info, clade, age, stage, true_genus)
+                for audit_entry in audit_buffer:
+                    if not isinstance(audit_entry, dict) or audit_entry.get('type') != 'MAIN':
+                        continue
+                    if str(audit_entry.get('genus', '')).strip().lower() != true_genus.strip().lower():
+                        continue
+                    if str(audit_entry.get('species', '')).strip().lower() != new_species:
+                        continue
+                    if info.get('is_type'):
+                        audit_entry['is_type'] = True
+                    if not has_valid_meta(audit_entry.get('author')):
+                        audit_entry['author'] = info['author']
+                    if not has_valid_meta(audit_entry.get('year')):
+                        audit_entry['year'] = info['year']
+                    break
+                continue
+
+            seen_species.add(new_species)
+            self.add_species_to_results(all_results, info, clade, age, stage, true_genus)
+            audit_buffer.append({
+                'type': 'MAIN',
+                'genus': info['genus'],
+                'species': info['species'],
+                'status': info['status'],
+                'is_type': info['is_type'],
+                'is_extant': info['is_extant'],
+                'author': info['author'],
+                'year': info['year']
+            })
 
     def extract_species_from_item(self, element, true_genus, header_says_type, genus_is_extant):
         """Извлекает данные одного вида из элемента (li, p, div)."""
@@ -722,6 +837,7 @@ class SpeciesDetailsExtractor:
         rows = infobox.find_all('tr')
         handled_tds = set()
         passed_classification = False
+        pending_migrations = []
 
         for tr in rows:
             th = tr.find('th')
@@ -779,9 +895,21 @@ class SpeciesDetailsExtractor:
                     items = [td]
 
             for item in items:
-                # Фиксируем миграцию только для блока Type species, передавая sc_genus (род из Scientific classification)
+                # Строка Type species может содержать базионим — старую комбинацию
+                # в другом роде. Не добавляем его как есть: после разбора списка
+                # видов резолвим корректную комбинацию (finalize_migrations).
                 if header_says_type:
-                    self.check_migrations(item, true_genus, reports)
+                    candidate = self.check_migrations(item, true_genus)
+                    if candidate:
+                        basionym_info = self.extract_species_from_item(
+                            item, true_genus, header_says_type, genus_is_extant
+                        )
+                        pending_migrations.append({"candidate": candidate, "info": basionym_info})
+                        logging.info(
+                            f"{true_genus}: [MIGRATION] type-species basionym "
+                            f"'{candidate['old_full']}' deferred to resolved combination"
+                        )
+                        continue
 
                 info = self.extract_species_from_item(item, true_genus, header_says_type, genus_is_extant)
                 if not info:
@@ -806,6 +934,13 @@ class SpeciesDetailsExtractor:
                 })
 
             handled_tds.add(id(td))
+
+        # Резолвим миграции типовых видов после сбора всех видов страницы
+        if pending_migrations:
+            self.finalize_migrations(
+                pending_migrations, true_genus, clade, age, stage,
+                seen_species, all_results, audit_buffer, reports
+            )
 
     def add_species_to_results(self, all_results, info, clade, age, stage, source_genus):
         """Добавляет или обновляет вид."""
@@ -1209,6 +1344,8 @@ def save_to_csv(all_results, filename):
                 clean_row = {k: (" ".join(str(v).split()) if isinstance(v, str) else v) for k, v in res.items()}
                 writer.writerow(clean_row)
         logging.info(f"Raw fauna data saved to: {os.path.abspath(filename)}")
+        if not config.BRIEF_CONSOLE:
+            print(f"Raw fauna data saved to: {os.path.abspath(filename)}")
     except Exception as e:
         logging.error(f"Could not save to CSV: {e}")
 

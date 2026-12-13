@@ -213,7 +213,8 @@ def build_database():
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 genus TEXT, species TEXT, is_type BOOLEAN, is_extant TEXT, status TEXT,
                 clade TEXT, stage TEXT, age_ma TEXT, author TEXT, year INTEGER,
-                base_specimen TEXT, scale_specimen TEXT, length REAL, volume REAL, mass REAL
+                base_specimen TEXT, scale_specimen TEXT, length REAL, volume REAL, mass REAL,
+                holotype TEXT, horizon TEXT, locality TEXT
             )""")
 
         # Таблица геохронологии (общая для всех, пересоздаем безопасно)
@@ -312,15 +313,20 @@ def build_database():
             length_val = to_float_or_none(row.get('length'))
             volume_val = to_float_or_none(row.get('volume'))
             mass_val = to_float_or_none(row.get('mass'))
+            holotype_val = to_str_or_none(row.get('holotype'))
+            horizon_val = to_str_or_none(row.get('horizon'))
+            locality_val = to_str_or_none(row.get('locality'))
 
             cursor.execute(f"""
                 INSERT INTO [{internal_config.TABLE_SPECIES}] 
                 (genus, species, is_type, is_extant, status, clade, stage, age_ma, author, year,
-                 base_specimen, scale_specimen, length, volume, mass) 
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                 base_specimen, scale_specimen, length, volume, mass,
+                 holotype, horizon, locality) 
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (row['genus'], row['species'], is_type_val, is_extant_val, status_val,
                  row.get('clade'), stage_val, age_val, row.get('author'), year_val,
-                 base_spec, scale_spec, length_val, volume_val, mass_val))
+                 base_spec, scale_spec, length_val, volume_val, mass_val,
+                 holotype_val, horizon_val, locality_val))
             
             current_progress += 1
             if not config.BRIEF_CONSOLE:

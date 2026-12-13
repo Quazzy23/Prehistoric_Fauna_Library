@@ -40,9 +40,10 @@ PIPELINE = [
     "fetch_geochronology.py",      # 2. Шкала ICS
     "parse_wiki_details.py",       # 3. Парсинг Википедии
     "sync_geostages.py",           # 5. Синхронизация времени
-    "audit_tool.py",               # 6. Аудит изменений
-    "build_catalog.py",            # 7. Мастер-каталог из research
-    "build_db.py"                  # 8. SQL-проекция из каталога
+    "parse_paleofile.py",          # 6. Обогащение данных Paleofile
+    "audit_tool.py",               # 7. Аудит изменений
+    "build_catalog.py",            # 8. Мастер-каталог из research
+    "build_db.py"                  # 9. SQL-проекция из каталога
 ]
 
 def run_script(script_name):
