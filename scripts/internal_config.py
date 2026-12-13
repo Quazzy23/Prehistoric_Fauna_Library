@@ -115,7 +115,6 @@ PALEOFIL_SETTINGS = {
 PALEOFIL_FIELD_KEY_TO_LABELS = {
     "holotype": ["Holotype"],
     "horizon": ["Horizon"],
-    "locality": ["Locality", "Localitiy"],
 }
 
 PALEOFIL_FIELD_BOUNDARY_LABELS = [
@@ -199,7 +198,7 @@ MIGRATIONS_FILE = _mode_values["MIGRATIONS_FILE"]
 # На запись — шесть логических строк:
 #   1) identity (asset_id / genus / species)
 #   2) research-поля
-#   3) Paleofile-поля (holotype / horizon / locality)
+#   3) Paleofile-поля (holotype / horizon)
 #   4) образцы и замеры (base_specimen / scale_specimen / length / volume / mass)
 #   5) производство (статус, этап, авторы этапов, публикация, архив)
 #   6) хэши (asset_hash / preview_hash)
@@ -212,7 +211,7 @@ CATALOG_RESEARCH_FIELDS = [
     "geo_stage", "age_ma", "author", "year", "source_genus",
 ]
 
-CATALOG_PALEOFIL_FIELDS = ["holotype", "horizon", "locality"]
+CATALOG_PALEOFIL_FIELDS = ["holotype", "horizon"]
 
 CATALOG_SPECIMEN_FIELDS = [
     "base_specimen", "scale_specimen", "length", "volume", "mass",

@@ -18,7 +18,6 @@ BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
 # [!] УНИФИКАЦИЯ: Все пути теперь привязаны к config
 FINAL_CSV = os.path.join(BASE_DIR, internal_config.TABLES_DIR, "final_fauna.csv")
-PALEOFIL_CSV = os.path.join(BASE_DIR, internal_config.TABLES_DIR, "paleofile_data.csv")
 SNAPSHOT_DIR= os.path.join(BASE_DIR, internal_config.SNAPSHOTS_DIR)
 DELETED_REGISTRY = os.path.join(BASE_DIR, internal_config.DELETED_REGISTRY)
 # Берем путь к истории динамически из конфига
@@ -226,20 +225,8 @@ def run_final_audit():
     new_species = []
     lost_species = []
 
-    # Paleofile-обогащение аудируется так же, как остальные научные данные.
-    paleofile_rows = []
-    if os.path.exists(PALEOFIL_CSV):
-        try:
-            logger.info(f"Opening Paleofile source: {os.path.abspath(PALEOFIL_CSV)}")
-            with open(PALEOFIL_CSV, 'r', encoding='utf-8-sig') as f:
-                paleofile_rows = list(csv.DictReader(f, delimiter=';'))
-            logger.info(f"Detected {len(paleofile_rows)} Paleofile records")
-        except Exception as e:
-            logger.error(f"Failed to read Paleofile CSV: {e}")
-    else:
-        logger.warning("Paleofile CSV not found; Paleofile audit skipped")
-
-    paleofile_available = bool(paleofile_rows)
+    # Paleofile-обогащение теперь приходит в том же final_fauna.csv отдельными
+    # колонками и аудируется так же, как остальные научные данные.
     has_old_paleofile = any(key.startswith("PALEOFIL:") for key in old_facts)
 
     with open(FINAL_CSV, 'r', encoding='utf-8-sig') as f:
@@ -252,6 +239,11 @@ def run_final_audit():
     sys_cols = ["genus", "species", "source_genus"]
     # Колонки, которые относятся к Роду (DATA)
     genus_attr = ["clade", "age", "stage"]
+    # Колонки обогащения Paleofile: аудируются отдельными PALEOFIL-ключами
+    paleofile_cols = ["holotype", "horizon", "paleofile_source", "paleofile_status"]
+    has_paleofile_columns = "paleofile_status" in (cols or [])
+    if not has_paleofile_columns:
+        logger.warning("Paleofile columns missing in final CSV; Paleofile audit skipped")
     
     total_rows = len(rows)
     logger.info(f"Detected {total_rows} species in {source_name}")
@@ -297,9 +289,13 @@ def run_final_audit():
             handled_data_keys_in_this_run.add(data_key)
 
         # --- Б) ОБРАБОТКА ВИДА (SPECIES) ---
-        # Сначала собираем "паспорт" из всех колонок, которые не системные и не принадлежат Роду
+        # Сначала собираем "паспорт" из всех колонок, которые не системные, не принадлежат Роду
+        # и не являются полями Paleofile (они аудируются отдельно ниже).
         # Сюда автоматически попадут: status, is_type, is_extant, author, year
-        species_info_list = [row[c] for c in cols if c not in sys_cols and c not in genus_attr]
+        species_info_list = [
+            row[c] for c in cols
+            if c not in sys_cols and c not in genus_attr and c not in paleofile_cols
+        ]
 
         # Ключ и итоговое значение (с страницей-источником в конце для LOST)
         s_key = f"SPECIES:{g}:{s}"
@@ -344,20 +340,24 @@ def run_final_audit():
                         "clean_msg": clean_msg,
                     })
 
-    # [4.1] АУДИТ PALEOFIL-ПОЛЕЙ
-    if paleofile_available:
-        for row in paleofile_rows:
+    # [4.1] АУДИТ PALEOFIL-ПОЛЕЙ (из объединённых колонок final_fauna.csv)
+    if has_paleofile_columns:
+        handled_paleofile_keys = set()
+        for row in rows:
             g = str(row.get('genus') or '').strip()
             s = str(row.get('species') or '').strip()
             if not g or not s:
                 continue
 
             p_key = f"PALEOFIL:{g}:{s}"
+            if p_key in handled_paleofile_keys:
+                continue
+            handled_paleofile_keys.add(p_key)
+
             p_val = " | ".join([
                 str(row.get('holotype') or '-').strip() or '-',
                 str(row.get('horizon') or '-').strip() or '-',
-                str(row.get('locality') or '-').strip() or '-',
-                str(row.get('status') or '-').strip() or '-',
+                str(row.get('paleofile_status') or '-').strip() or '-',
             ])
             current_facts[p_key] = p_val
             seen_in_this_session.add(p_key)
@@ -376,7 +376,7 @@ def run_final_audit():
                 report['NEW'].append(clean_msg)
                 logger.warning(f"[NEW] {clean_msg}")
     else:
-        # If the source is unavailable, preserve the previous Paleofile facts
+        # If the columns are unavailable, preserve the previous Paleofile facts
         # instead of marking everything as LOST.
         for key, value in old_facts.items():
             if key.startswith("PALEOFIL:"):
@@ -428,7 +428,7 @@ def run_final_audit():
                     })
 
     # [5.0] ПРОПАВШИЕ PALEOFIL-ЗАПИСИ
-    if paleofile_available:
+    if has_paleofile_columns:
         for k in all_old_keys:
             if not k.startswith("PALEOFIL:") or k in seen_in_this_session:
                 continue

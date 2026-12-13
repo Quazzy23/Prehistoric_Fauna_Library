@@ -70,10 +70,11 @@ PFL — научный ETL-пайплайн и DAM-система для 3D-ре
    2. fetch_geochronology.py— geochronology_ref.csv
    3. parse_wiki_details.py — raw_fauna.csv, taxonomic_tree.csv,
                               known_migrations.json
-   4. sync_geostages.py     — final_fauna.csv
-   5. audit_tool.py         — project_history.txt, deleted_registry.json
-   6. build_catalog.py      — catalog/<mode>.json (мастер-каталог)
-   7. build_db.py           — database/prehistoric_library.sqlite,
+   4. sync_geostages.py     — synced_fauna.csv (промежуточный)
+   5. parse_paleofile.py    — final_fauna.csv (единый обогащённый)
+   6. audit_tool.py         — project_history.txt, deleted_registry.json
+   7. build_catalog.py      — catalog/<mode>.json (мастер-каталог)
+   8. build_db.py           — database/prehistoric_library.sqlite,
                               database/sql/queries.sql
 
 РЕЗУЛЬТАТ:

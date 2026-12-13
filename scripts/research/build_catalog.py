@@ -16,7 +16,6 @@ BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 DATA_ROOT = os.path.join(BASE_DIR, internal_config.TABLES_DIR)
 
 INPUT_CSV = os.path.join(DATA_ROOT, "final_fauna.csv")
-PALEOFIL_CSV = os.path.join(DATA_ROOT, "paleofile_data.csv")
 CATALOG_PATH = os.path.join(BASE_DIR, internal_config.MASTER_CATALOG)
 MIGRATIONS_FILE = os.path.join(BASE_DIR, internal_config.MIGRATIONS_FILE)
 
@@ -74,7 +73,6 @@ def make_default_entry(genus, species):
         "source_genus": "",
         "holotype": "",
         "horizon": "",
-        "locality": "",
     }
 
 
@@ -154,7 +152,7 @@ def find_migrated_entry(genus, species, migrations, old_catalog_dict, consumed_k
 
 
 def load_paleofile_data(path):
-    """Loads Paleofile enrichment keyed by (genus, species)."""
+    """Loads Paleofile enrichment from the merged final CSV keyed by (genus, species)."""
     data = {}
     if not os.path.exists(path):
         return data
@@ -167,28 +165,28 @@ def load_paleofile_data(path):
                 species = clean(row.get("species"))
                 if not genus or not species:
                     continue
-                if clean(row.get("status")) != "found":
+                if clean(row.get("paleofile_status")) != "found":
                     continue
                 key = (genus.lower(), species.lower())
                 data[key] = {
                     "holotype": clean(row.get("holotype")),
                     "horizon": clean(row.get("horizon")),
-                    "locality": clean(row.get("locality")),
                 }
     except Exception as e:
-        logging.warning(f"Failed to read Paleofile CSV: {e}")
+        logging.warning(f"Failed to read Paleofile fields from final CSV: {e}")
 
     return data
 
 
 def apply_paleofile_fields(entry, paleofile_row):
-    # Remove the deprecated field from catalogs built by older versions.
+    # Remove fields deprecated by older Paleofile schema versions.
     entry.pop("paleofile_age", None)
+    entry.pop("locality", None)
 
     if not paleofile_row:
         return
 
-    for key in ("holotype", "horizon", "locality"):
+    for key in ("holotype", "horizon"):
         value = clean(paleofile_row.get(key))
         if value:
             entry[key] = value
@@ -258,11 +256,8 @@ def build_catalog():
     if not isinstance(migrations, dict):
         migrations = {}
 
-    paleofile_data = load_paleofile_data(PALEOFIL_CSV)
-    if os.path.exists(PALEOFIL_CSV):
-        logger.info(f"Paleofile enrichment records: {len(paleofile_data)}")
-    else:
-        logger.info("Paleofile enrichment file not found, continuing without it")
+    paleofile_data = load_paleofile_data(INPUT_CSV)
+    logger.info(f"Paleofile enrichment records: {len(paleofile_data)}")
 
     logger.info(f"Existing catalog entries: {len(old_catalog)}")
     logger.info(f"Known migrations: {len(migrations)}")

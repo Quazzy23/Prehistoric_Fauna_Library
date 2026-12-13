@@ -39,9 +39,9 @@ PIPELINE = [
     "fetch_taxa_list.py",          # 1. Список видов
     "fetch_geochronology.py",      # 2. Шкала ICS
     "parse_wiki_details.py",       # 3. Парсинг Википедии
-    "sync_geostages.py",           # 5. Синхронизация времени
-    "parse_paleofile.py",          # 6. Обогащение данных Paleofile
-    "audit_tool.py",               # 7. Аудит изменений
+    "sync_geostages.py",           # 5. Синхронизация времени -> synced_fauna.csv
+    "parse_paleofile.py",          # 6. Обогащение -> единый final_fauna.csv
+    "audit_tool.py",               # 7. Аудит изменений (final_fauna.csv)
     "build_catalog.py",            # 8. Мастер-каталог из research
     "build_db.py"                  # 9. SQL-проекция из каталога
 ]

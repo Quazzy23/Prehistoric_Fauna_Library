@@ -16,7 +16,9 @@ DATA_ROOT = os.path.join(BASE_DIR, internal_config.TABLES_DIR)
 
 GEO_CSV = os.path.join(DATA_ROOT, "geochronology_ref.csv")
 SOURCE_CSV = os.path.join(DATA_ROOT, "raw_fauna.csv")
-FINAL_CSV = os.path.join(DATA_ROOT, "final_fauna.csv")
+# Промежуточный файл: синхронизированные ярусы. Финальный final_fauna.csv
+# собирает parse_paleofile.py, добавляя к этим данным поля Paleofile.
+SYNCED_CSV = os.path.join(DATA_ROOT, "synced_fauna.csv")
 
 # Настройка логов
 LOG_FILE = os.path.join(internal_config.LOGS_DIR, "sync_geostages.log")
@@ -223,13 +225,13 @@ def sync_stages():
     # Сохранение
     if final_data:
         try:
-            with open(FINAL_CSV, 'w', newline='', encoding='utf-8-sig') as f:
+            with open(SYNCED_CSV, 'w', newline='', encoding='utf-8-sig') as f:
                 # Используем захваченные заголовки (headers)
                 writer = csv.DictWriter(f, fieldnames=headers, delimiter=';')
                 writer.writeheader()
                 writer.writerows(final_data)
             
-            path_msg = f"Final list saved to {os.path.abspath(FINAL_CSV)}"
+            path_msg = f"Synced list saved to {os.path.abspath(SYNCED_CSV)}"
             if not config.BRIEF_CONSOLE:
                 print(path_msg)
             logging.info(path_msg)

@@ -21,9 +21,12 @@ import local_settings
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 DATA_ROOT = os.path.join(BASE_DIR, internal_config.TABLES_DIR)
 
-INPUT_FINAL_CSV = os.path.join(DATA_ROOT, "final_fauna.csv")
+# Вход — промежуточный CSV от sync_geostages.py; выход — единый финальный CSV
+# со всеми научными полями (включая обогащение Paleofile), который получает
+# audit_tool.py. Отдельный paleofile_data.csv больше не создаётся.
+INPUT_SYNCED_CSV = os.path.join(DATA_ROOT, "synced_fauna.csv")
 INPUT_RAW_CSV = os.path.join(DATA_ROOT, "raw_fauna.csv")
-OUTPUT_CSV = os.path.join(DATA_ROOT, "paleofile_data.csv")
+OUTPUT_CSV = os.path.join(DATA_ROOT, "final_fauna.csv")
 
 LOG_FILE = os.path.join(internal_config.LOGS_DIR, "parse_paleofile.log")
 os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
@@ -42,8 +45,8 @@ MISSING_VAL = "-"
 total_bytes_downloaded = 0
 
 TARGET_COLUMNS = [
-    "genus", "species", "holotype", "horizon", "locality",
-    "source_url", "status",
+    "genus", "species", "holotype", "horizon",
+    "paleofile_source", "paleofile_status",
 ]
 
 FIELD_KEY_TO_LABELS = internal_config.PALEOFIL_FIELD_KEY_TO_LABELS
@@ -112,24 +115,100 @@ def flatten_html(raw_html):
     return text.strip()
 
 
-def extract_field(block, labels):
-    """Extracts a field value up to the next known Paleofile label."""
+def field_pattern(labels):
     label_pattern = "|".join(re.escape(label) for label in labels)
     boundary_pattern = "|".join(re.escape(label) for label in FIELD_BOUNDARY_LABELS)
-
-    pattern = re.compile(
+    return re.compile(
         r'(?i)(?<![A-Za-z])(' + label_pattern + r')\s*:\s*'
         r'(.*?)'
-        r'(?=\s+(?:' + boundary_pattern + r')\s*:|\Z)',
+        r'(?=\s*(?:' + boundary_pattern + r')\s*:|\Z)',
         re.DOTALL,
     )
 
-    match = pattern.search(block)
+
+def extract_field(block, labels):
+    """Extracts the first field value up to the next known Paleofile label."""
+    match = field_pattern(labels).search(block)
     if not match:
         return MISSING_VAL
 
     value = collapse_ws(match.group(2))
     return value if value else MISSING_VAL
+
+
+def clean_horizon(value):
+    value = collapse_ws(value)
+    value = re.sub(r'\s*\.+\s*$', '', value)
+    return value.strip()
+
+
+HORIZON_MODIFIERS = {
+    "upper", "lower", "middle", "late", "early", "latest", "earliest",
+    "uppermost", "lowermost", "base", "top", "part", "of", "the", "unit",
+    "member", "members",
+    "cretaceous", "jurassic", "triassic", "permian", "carboniferous",
+    "devonian", "silurian", "ordovician", "cambrian", "paleogene",
+    "neogene", "quaternary", "tertiary",
+}
+
+FORMATION_RE = re.compile(
+    r'\b([A-Z][A-Za-z\-]+(?:\s+[A-Z][A-Za-z\-]+)*\s+Formation)\b',
+    re.IGNORECASE,
+)
+
+UNIT_SUFFIX_PATTERNS = [
+    r'\bformations?\b', r'\bgroups?\b', r'\bbeds?\b', r'\bclays?\b',
+    r'\bsandstones?\b', r'\blimestones?\b', r'\bshales?\b',
+    r'\bmudstones?\b', r'\bsiltstones?\b', r'\bcoals?\b', r'\btuffs?\b',
+    r'\bmembers?\b',
+]
+
+
+def normalize_horizon_value(value):
+    """Reduces a Horizon string to the formation/unit it names."""
+    value = clean_horizon(value)
+    if not value or value == MISSING_VAL:
+        return None
+
+    parts = [part.strip() for part in value.split(',') if part.strip()]
+
+    for part in parts:
+        match = FORMATION_RE.search(part)
+        if not match:
+            continue
+
+        words = match.group(1).split()
+        while len(words) > 2 and words[0].lower() in HORIZON_MODIFIERS:
+            words.pop(0)
+        return " ".join(words)
+
+    lowered = value.lower()
+    if any(re.search(pattern, lowered) for pattern in UNIT_SUFFIX_PATTERNS):
+        return parts[0]
+
+    return None
+
+
+def extract_all_fields(block, labels):
+    """Extracts every occurrence of a repeated field, e.g. Horizon."""
+    values = []
+    for match in field_pattern(labels).finditer(block):
+        unit = normalize_horizon_value(match.group(2))
+        if unit:
+            values.append(unit)
+    return values
+
+
+def unique_values(values):
+    seen = set()
+    result = []
+    for value in values:
+        key = value.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(value)
+    return result
 
 
 def split_species_blocks(page_text):
@@ -155,6 +234,22 @@ def trim_at_referred_material(block):
     return block
 
 
+def build_species_fields(block):
+    holotype_labels = FIELD_KEY_TO_LABELS.get("holotype", ["Holotype"])
+    horizon_labels = FIELD_KEY_TO_LABELS.get("horizon", ["Horizon"])
+
+    main_block = trim_at_referred_material(block)
+    holotype = extract_field(main_block, holotype_labels)
+
+    horizons = unique_values(extract_all_fields(block, horizon_labels))
+    horizon = "; ".join(horizons) if horizons else MISSING_VAL
+
+    return {
+        "holotype": holotype,
+        "horizon": horizon,
+    }
+
+
 def extract_species_fields(page_text, genus, species):
     blocks = split_species_blocks(page_text)
 
@@ -163,8 +258,7 @@ def extract_species_fields(page_text, genus, species):
         for epithet, block in blocks:
             if epithet != target:
                 continue
-            block = trim_at_referred_material(block)
-            return {key: extract_field(block, labels) for key, labels in FIELD_KEY_TO_LABELS.items()}
+            return build_species_fields(block)
         return None
 
     # Fallback for rare pages without an explicit "Species:" header:
@@ -178,8 +272,7 @@ def extract_species_fields(page_text, genus, species):
     if lower_text.count("holotype:") != 1:
         return None
 
-    block = trim_at_referred_material(page_text)
-    return {key: extract_field(block, labels) for key, labels in FIELD_KEY_TO_LABELS.items()}
+    return build_species_fields(page_text)
 
 
 class PaleofileResolver:
@@ -446,39 +539,79 @@ class PaleofileResolver:
         return urls
 
 
-def load_targets():
-    source = INPUT_FINAL_CSV if os.path.exists(INPUT_FINAL_CSV) else INPUT_RAW_CSV
-    if not os.path.exists(source):
-        return [], source
+def load_source():
+    """Loads the intermediate CSV produced by sync_geostages.py.
 
-    targets = []
-    seen = set()
+    Falls back to raw_fauna.csv when the sync step has not been run.
+    Returns (headers, rows, source_path).
+    """
+    source = None
+    for candidate in (INPUT_SYNCED_CSV, INPUT_RAW_CSV):
+        if os.path.exists(candidate):
+            source = candidate
+            break
+
+    if source is None:
+        return [], [], None
+
     try:
         with open(source, "r", encoding="utf-8-sig") as handle:
             reader = csv.DictReader(handle, delimiter=";")
-            for row in reader:
-                genus = clean_value(row.get("genus"))
-                species = clean_value(row.get("species"))
-                if not genus or not species or species == MISSING_VAL:
-                    continue
-                key = (genus.lower(), species.lower())
-                if key in seen:
-                    continue
-                seen.add(key)
-                targets.append((genus, species))
+            headers = list(reader.fieldnames or [])
+            rows = list(reader)
     except Exception as exc:
-        logging.error(f"Failed to read target species: {exc}")
+        logging.error(f"Failed to read source CSV: {exc}")
+        return [], [], source
 
-    return targets, source
+    return headers, rows, source
 
 
-def save_results(rows):
+def collect_targets(rows):
+    """Returns [(genus, species), ...] for parsing Paleofile pages."""
+    targets = []
+    seen = set()
+    for row in rows:
+        genus = clean_value(row.get("genus"))
+        species = clean_value(row.get("species"))
+        if not genus or not species or species == MISSING_VAL:
+            continue
+        key = (genus.lower(), species.lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        targets.append((genus, species))
+    return targets
+
+
+def merge_and_save(headers, rows, results):
+    """Appends Paleofile fields to every source row and writes the single final CSV."""
+    output_columns = [column for column in headers if column]
+    for column in TARGET_COLUMNS:
+        if column not in output_columns:
+            output_columns.append(column)
+
+    for row in rows:
+        genus = clean_value(row.get("genus"))
+        species = clean_value(row.get("species"))
+        result = results.get((genus.lower(), species.lower()))
+        if result is None:
+            result = {
+                "holotype": MISSING_VAL,
+                "horizon": MISSING_VAL,
+                "paleofile_source": MISSING_VAL,
+                "paleofile_status": "not_found",
+            }
+        for column in TARGET_COLUMNS:
+            if column not in ("genus", "species"):
+                row[column] = result.get(column, MISSING_VAL)
+
     os.makedirs(os.path.dirname(OUTPUT_CSV), exist_ok=True)
     with open(OUTPUT_CSV, "w", newline="", encoding="utf-8-sig") as handle:
-        writer = csv.DictWriter(handle, fieldnames=TARGET_COLUMNS, delimiter=";")
+        writer = csv.DictWriter(
+            handle, fieldnames=output_columns, delimiter=";", extrasaction="ignore"
+        )
         writer.writeheader()
-        for row in rows:
-            writer.writerow({key: row.get(key, MISSING_VAL) for key in TARGET_COLUMNS})
+        writer.writerows(rows)
 
 
 def main():
@@ -492,8 +625,9 @@ def main():
     else:
         print("Starting script: PARSE_PALEOFILE")
 
-    targets, source = load_targets()
-    if not targets:
+    headers, source_rows, source = load_source()
+    targets = collect_targets(source_rows)
+    if not source or not targets:
         message = f"No target species found in {source}"
         logger.error(message)
         print(f"[ERROR] {message}")
@@ -509,7 +643,7 @@ def main():
         config.RESEARCH_MODE, session, logger, PALEOFIL_MODE_SETTINGS
     )
 
-    rows = []
+    results = {}
     found_names = []
     not_found_details = []
     logged_pages = set()
@@ -533,6 +667,8 @@ def main():
                 break
             tried_pages.append(f"{candidate_url} -> species absent")
 
+        key = (genus.lower(), species.lower())
+
         if fields is None:
             if candidates:
                 details = "; ".join(tried_pages)
@@ -541,26 +677,20 @@ def main():
 
             logger.error(f"{genus} {species}: ERROR (Species not found; {details})")
             not_found_details.append(f"{genus} {species}: {details}")
-            rows.append({
-                "genus": genus,
-                "species": species,
+            results[key] = {
                 "holotype": MISSING_VAL,
                 "horizon": MISSING_VAL,
-                "locality": MISSING_VAL,
-                "source_url": source_url,
-                "status": "not_found",
-            })
+                "paleofile_source": source_url,
+                "paleofile_status": "not_found",
+            }
         else:
             row = {
-                "genus": genus,
-                "species": species,
                 "holotype": fields.get("holotype", MISSING_VAL),
                 "horizon": fields.get("horizon", MISSING_VAL),
-                "locality": fields.get("locality", MISSING_VAL),
-                "source_url": source_url,
-                "status": "found",
+                "paleofile_source": source_url,
+                "paleofile_status": "found",
             }
-            rows.append(row)
+            results[key] = row
             found_names.append(f"{genus} {species}")
 
             page_key = (genus, source_url)
@@ -570,7 +700,7 @@ def main():
 
             logger.info(
                 f"{genus}: {genus} | {species} | "
-                f"{row['holotype']} | {row['horizon']} | {row['locality']}"
+                f"{row['holotype']} | {row['horizon']}"
             )
 
         if not config.BRIEF_CONSOLE:
@@ -581,9 +711,9 @@ def main():
         print()
 
     try:
-        save_results(rows)
+        merge_and_save(headers, source_rows, results)
     except Exception as exc:
-        message = f"Failed to save Paleofile CSV: {exc}"
+        message = f"Failed to save final CSV: {exc}"
         logger.error(message)
         print(f"[ERROR] {message}")
         return False
@@ -592,7 +722,7 @@ def main():
     logger.info(f"Total species extracted: {len(found_names)}")
     size_mb = total_bytes_downloaded / (1024 * 1024)
     logger.info(f"Total data downloaded: {size_mb:.2f} MB")
-    logger.info(f"Paleofile data saved to: {os.path.abspath(OUTPUT_CSV)}")
+    logger.info(f"Final enriched CSV saved to: {os.path.abspath(OUTPUT_CSV)}")
 
     logger.info("=== FINAL DATA FETCH REPORT ===")
     logger.info(f"[1] SPECIES NOT FOUND ({len(not_found_details)})")
@@ -606,7 +736,7 @@ def main():
     else:
         print("Parsing completed.")
         print(f"[ERROR] Species not found: {len(not_found_details)} (see log)")
-        print(f"Paleofile data saved to: {os.path.abspath(OUTPUT_CSV)}")
+        print(f"Final enriched CSV saved to: {os.path.abspath(OUTPUT_CSV)}")
         print("Script ended: PARSE_PALEOFILE")
 
     return True
