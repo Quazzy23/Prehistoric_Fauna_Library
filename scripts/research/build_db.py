@@ -15,11 +15,10 @@ import internal_config
 
 # --- ПУТИ И НАСТРОЙКИ ---
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-DATA_ROOT = os.path.join(BASE_DIR, internal_config.TABLES_DIR)
 
-INPUT_CSV = os.path.join(DATA_ROOT, "final_fauna.csv")
-GEO_CSV = os.path.join(DATA_ROOT, "geochronology_ref.csv")
-CLASSIFICATION_CSV = os.path.join(DATA_ROOT, "taxonomic_tree.csv")
+INPUT_CSV = os.path.join(BASE_DIR, internal_config.WIKI_FAUNA_SYNCED_CSV)
+GEO_CSV = os.path.join(BASE_DIR, internal_config.GEOCHRONOLOGY_REF_CSV)
+CLASSIFICATION_CSV = os.path.join(BASE_DIR, internal_config.WIKI_TAXONOMY_TREE_CSV)
 CATALOG_JSON = os.path.join(BASE_DIR, internal_config.MASTER_CATALOG)
 
 DB_DIR = os.path.join(BASE_DIR, "database")
@@ -43,66 +42,27 @@ logging.basicConfig(
     encoding='utf-8'
 )
 
+def to_extant_bool(val):
+    if isinstance(val, bool):
+        return val
+    return str(val or "").strip().lower() in ("extant", "true", "1", "yes")
+
+
 def to_float_or_none(val):
-    if val is None or val == "" or val == "-":
+    if val is None:
+        return None
+    text = str(val).strip()
+    if not text or text == "-":
         return None
     try:
-        return float(val)
+        return float(text)
     except (TypeError, ValueError):
         return None
 
-def to_str_or_none(val):
-    if val is None:
-        return None
-    s = str(val).strip()
-    return s if s and s != "-" else None
 
-def enrich_species_from_catalog(cursor, table_name, catalog_path):
-    """Переносит научные замеры (образцы, длину, объём, массу) из мастер-каталога в SQLite."""
-    if not os.path.exists(catalog_path):
-        return 0
-
-    try:
-        with open(catalog_path, 'r', encoding='utf-8') as f:
-            catalog = json.load(f)
-    except Exception as e:
-        logging.warning(f"Failed to read catalog for enrichment: {e}")
-        return 0
-
-    if not isinstance(catalog, list):
-        return 0
-
-    updated_count = 0
-    for item in catalog:
-        if item.get("is_archived", False):
-            continue
-
-        genus = str(item.get("genus", "")).strip()
-        species = str(item.get("species", "")).strip()
-        if not genus or not species:
-            continue
-
-        base_spec = to_str_or_none(item.get("base_specimen"))
-        scale_spec = to_str_or_none(item.get("scale_specimen"))
-        length_val = to_float_or_none(item.get("length"))
-        volume_val = to_float_or_none(item.get("volume"))
-        mass_val = to_float_or_none(item.get("mass"))
-
-        if base_spec is None and scale_spec is None and length_val is None and volume_val is None and mass_val is None:
-            continue
-
-        cursor.execute(
-            f"""
-            UPDATE [{table_name}]
-            SET base_specimen = ?, scale_specimen = ?, length = ?, volume = ?, mass = ?
-            WHERE LOWER(genus) = ? AND LOWER(species) = ?
-            """,
-            (base_spec, scale_spec, length_val, volume_val, mass_val, genus.lower(), species.lower())
-        )
-        if cursor.rowcount > 0:
-            updated_count += 1
-
-    return updated_count
+def existing_table_columns(cursor, table_name):
+    cursor.execute(f"PRAGMA table_info([{table_name}])")
+    return [row[1] for row in cursor.fetchall()]
 
 def build_database():
     logging.info("--- SCRIPT START: BUILD_DB ---")
@@ -174,11 +134,16 @@ def build_database():
     n_species = len(data_species)
     n_geo = len(data_geo)
     n_taxo = len(data_taxo) - 1 if len(data_taxo) > 0 else 0
-    total_items = n_species + n_geo + n_taxo
+    n_occ = 0
+    for row in data_species:
+        occ_list = row.get("occurrences")
+        if isinstance(occ_list, list):
+            n_occ += sum(1 for occ in occ_list if isinstance(occ, dict))
+    total_items = n_species + n_geo + n_taxo + n_occ
 
     if not config.BRIEF_CONSOLE:
-        print(f"Total species/geo units/taxa branches: {n_species}/{n_geo}/{n_taxo}")
-    logging.info(f"Summary total to import: {total_items} items")
+        print(f"Total species/geo units/taxa branches/occurrences: {n_species}/{n_geo}/{n_taxo}/{n_occ}")
+    logging.info(f"Summary total to import: {total_items} items (occurrences: {n_occ})")
 
     # 2. ПОДГОТОВКА БД И ТАБЛИЦ
     if not os.path.exists(DB_DIR): 
@@ -195,7 +160,30 @@ def build_database():
         # не трогая таблицы других животных (ichthyosaurs, pterosaurs и др.)
         logging.info(f"Refreshing tables for mode [{config.RESEARCH_MODE}]...")
         
-        mode_tables = [internal_config.TABLE_SPECIES, internal_config.TABLE_TAXONOMY]
+        old_species_table = internal_config.TABLE_SPECIES
+        cursor.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+            (old_species_table,),
+        )
+        old_asset_ids = set()
+        if cursor.fetchone():
+            old_cols = existing_table_columns(cursor, old_species_table)
+            if "asset_id" in old_cols:
+                cursor.execute(f"SELECT asset_id FROM [{old_species_table}]")
+                old_asset_ids.update(
+                    str(r[0]).strip() for r in cursor.fetchall()
+                    if r and r[0] is not None and str(r[0]).strip()
+                )
+            elif "genus" in old_cols and "species" in old_cols:
+                cursor.execute(f"SELECT genus, species FROM [{old_species_table}]")
+                for genus, species in cursor.fetchall():
+                    if genus and species:
+                        old_asset_ids.add(f"{genus}_{species}")
+
+        mode_tables = [
+            internal_config.TABLE_SPECIES,
+            internal_config.TABLE_TAXONOMY,
+        ]
         for t_name in mode_tables:
             cursor.execute(f"DROP TABLE IF EXISTS [{t_name}]")
             try:
@@ -203,33 +191,52 @@ def build_database():
             except:
                 pass
             logging.info(f"Dropped existing mode table: {t_name}")
-            
+
+        if old_asset_ids:
+            cursor.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+                (internal_config.TABLE_OCCURRENCES,),
+            )
+            if cursor.fetchone():
+                cursor.executemany(
+                    f"DELETE FROM [{internal_config.TABLE_OCCURRENCES}] WHERE asset_id = ?",
+                    [(asset_id,) for asset_id in sorted(old_asset_ids)],
+                )
+                logging.info(
+                    f"Removed old occurrences for {len(old_asset_ids)} assets of mode [{config.RESEARCH_MODE}]"
+                )
+
         conn.commit()
         
         # Создаем таблицу видов текущего режима
         logging.info(f"Creating table: {internal_config.TABLE_SPECIES}")
         cursor.execute(f"""
             CREATE TABLE [{internal_config.TABLE_SPECIES}] (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                genus TEXT, species TEXT, is_type BOOLEAN, is_extant TEXT, status TEXT,
-                clade TEXT, stage TEXT, age_ma TEXT, horizon TEXT, holotype TEXT,
-                base_specimen TEXT, scale_specimen TEXT, length REAL, volume REAL, mass REAL,
-                author TEXT, year INTEGER
+                asset_id TEXT,
+                genus TEXT, species TEXT, is_type BOOLEAN, is_extant BOOLEAN,
+                status TEXT, pbdb_taxon_status TEXT, type_specimen TEXT,
+                clade TEXT, stage TEXT, age_ma TEXT, author TEXT, year INTEGER
             )""")
 
+        # Общая таблица находок PBDB (связь с видом по asset_id)
+        cursor.execute(f"""
+            CREATE TABLE IF NOT EXISTS [{internal_config.TABLE_OCCURRENCES}] (
+                asset_id TEXT,
+                formation TEXT, cc TEXT, state TEXT,
+                lat REAL, lng REAL, paleolat REAL, paleolng REAL
+            )""")
+        cursor.execute(
+            f"CREATE INDEX IF NOT EXISTS [idx_occurrences_asset_id] "
+            f"ON [{internal_config.TABLE_OCCURRENCES}] (asset_id)"
+        )
 
         # Таблица геохронологии (общая для всех, пересоздаем безопасно)
+        logging.info(f"Creating table: {internal_config.TABLE_GEOLOGY}")
+        cursor.execute(f"DROP TABLE IF EXISTS [{internal_config.TABLE_GEOLOGY}]")
         cursor.execute(f"""
-            CREATE TABLE IF NOT EXISTS [{internal_config.TABLE_GEOLOGY}] (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+            CREATE TABLE [{internal_config.TABLE_GEOLOGY}] (
                 eon TEXT, era TEXT, period TEXT, epoch TEXT, stage TEXT, start_ma REAL, uncertainty REAL
             )""")
-        # Очищаем старые гео-записи, чтобы не дублировать
-        cursor.execute(f"DELETE FROM [{internal_config.TABLE_GEOLOGY}]")
-        try:
-            cursor.execute("DELETE FROM sqlite_sequence WHERE name = ?", (internal_config.TABLE_GEOLOGY,))
-        except:
-            pass
 
         # Таблица таксономии текущего режима
         if len(data_taxo) > 0:
@@ -292,55 +299,78 @@ def build_database():
     except Exception as e: 
         errors.append(f"Taxonomy import failed: {e}")
 
-    # В) Виды
+    # В) Виды и находки PBDB
     logging.info("Starting Species import...")
+    imported_occ = 0
     try:
         for row in data_species:
             is_catalog = "asset_id" in row
+            asset_id_val = (
+                str(row.get("asset_id") or "").strip()
+                if is_catalog else ""
+            ) or f"{row['genus']}_{row['species']}"
 
             status_val = row.get('taxon_status') if is_catalog else row.get('status')
+            pbdb_status_val = (row.get('pbdb_taxon_status') or "") if is_catalog else ""
+            type_specimen_val = (row.get('type_specimen') or "") if is_catalog else ""
             stage_val = row.get('geo_stage') if is_catalog else row.get('stage')
             age_val = row.get('age_ma') if is_catalog else row.get('age')
 
             is_type_val = row.get('is_type', 'False')
-            is_extant_val = row.get('is_extant', 'extinct')
+            is_extant_val = to_extant_bool(row.get('is_extant'))
 
             raw_y = row.get('year')
             clean_year = re.sub(r'\D', '', str(raw_y)) if raw_y is not None else None
             year_val = int(clean_year) if clean_year else None
 
-            base_spec = to_str_or_none(row.get('base_specimen'))
-            scale_spec = to_str_or_none(row.get('scale_specimen'))
-            length_val = to_float_or_none(row.get('length'))
-            volume_val = to_float_or_none(row.get('volume'))
-            mass_val = to_float_or_none(row.get('mass'))
-            holotype_val = to_str_or_none(row.get('holotype'))
-            horizon_val = to_str_or_none(row.get('horizon'))
-
             cursor.execute(f"""
                 INSERT INTO [{internal_config.TABLE_SPECIES}] 
-                (genus, species, is_type, is_extant, status, clade, stage, age_ma, author, year,
-                 base_specimen, scale_specimen, length, volume, mass,
-                 holotype, horizon) 
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (row['genus'], row['species'], is_type_val, is_extant_val, status_val,
-                 row.get('clade'), stage_val, age_val, row.get('author'), year_val,
-                 base_spec, scale_spec, length_val, volume_val, mass_val,
-                 holotype_val, horizon_val))
-            
+                (asset_id, genus, species, is_type, is_extant, status, pbdb_taxon_status,
+                 type_specimen, clade, stage, age_ma, author, year)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (asset_id_val, row['genus'], row['species'], is_type_val, is_extant_val,
+                 status_val, pbdb_status_val, type_specimen_val,
+                 row.get('clade'), stage_val, age_val,
+                 row.get('author'), year_val))
+
             current_progress += 1
             if not config.BRIEF_CONSOLE:
                 sys.stdout.write(f"\rImporting... [{current_progress}/{total_items}]")
                 sys.stdout.flush()
                 time.sleep(0.0001)
+
+            occurrences = row.get("occurrences") if is_catalog else []
+            cursor.execute(
+                f"DELETE FROM [{internal_config.TABLE_OCCURRENCES}] WHERE asset_id = ?",
+                (asset_id_val,),
+            )
+            if isinstance(occurrences, list):
+                for occ in occurrences:
+                    if not isinstance(occ, dict):
+                        continue
+                    cursor.execute(f"""
+                        INSERT INTO [{internal_config.TABLE_OCCURRENCES}]
+                        (asset_id, formation, cc, state, lat, lng, paleolat, paleolng)
+                        VALUES (?,?,?,?,?,?,?,?)""",
+                        (
+                            asset_id_val,
+                            occ.get('formation', '') or '',
+                            occ.get('cc', '') or '',
+                            occ.get('state', '') or '',
+                            to_float_or_none(occ.get('lat')),
+                            to_float_or_none(occ.get('lng')),
+                            to_float_or_none(occ.get('paleolat')),
+                            to_float_or_none(occ.get('paleolng')),
+                        ))
+                    imported_occ += 1
+                    current_progress += 1
+                    if not config.BRIEF_CONSOLE:
+                        sys.stdout.write(f"\rImporting... [{current_progress}/{total_items}]")
+                        sys.stdout.flush()
         logging.info(f"Species table: OK (Imported {n_species} records)")
+        logging.info(f"Occurrences table: OK (Imported {imported_occ} records)")
     except Exception as e: 
         errors.append(f"Species import failed: {e}")
-
-    # Г) Обогащение научными замерами из мастер-каталога
-    enriched = enrich_species_from_catalog(cursor, internal_config.TABLE_SPECIES, CATALOG_JSON)
-    if enriched > 0:
-        logging.info(f"Research metrics enrichment: {enriched} species updated from catalog")
 
     conn.commit()
     conn.close()

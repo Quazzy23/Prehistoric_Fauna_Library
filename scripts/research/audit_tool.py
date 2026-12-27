@@ -16,11 +16,10 @@ from datetime import datetime
 # --- ПУТИ ---
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
-# [!] УНИФИКАЦИЯ: Все пути теперь привязаны к config
-FINAL_CSV = os.path.join(BASE_DIR, internal_config.TABLES_DIR, "final_fauna.csv")
-SNAPSHOT_DIR= os.path.join(BASE_DIR, internal_config.SNAPSHOTS_DIR)
+WIKI_FAUNA_CSV = os.path.join(BASE_DIR, internal_config.WIKI_FAUNA_SYNCED_CSV)
+PBDB_FAUNA_FILE = os.path.join(BASE_DIR, internal_config.PBDB_FAUNA_JSON)
+SNAPSHOT_DIR = os.path.join(BASE_DIR, internal_config.SNAPSHOTS_DIR)
 DELETED_REGISTRY = os.path.join(BASE_DIR, internal_config.DELETED_REGISTRY)
-# Берем путь к истории динамически из конфига
 HISTORY_FILE = os.path.join(BASE_DIR, internal_config.HISTORY_FILE)
 MIGRATIONS_FILE = os.path.join(BASE_DIR, internal_config.MIGRATIONS_FILE)
 
@@ -42,6 +41,51 @@ def load_json(path):
             try: return json.load(f)
             except: return {}
     return {}
+
+
+def clean_value(value):
+    if value is None:
+        return ""
+    return str(value).strip()
+
+
+def normalize_pbdb_record(record):
+    if not isinstance(record, dict):
+        return {
+            "pbdb_taxon_status": "not_found",
+            "type_specimen": "",
+        }
+    return {
+        "pbdb_taxon_status": clean_value(record.get("pbdb_taxon_status")) or "not_found",
+        "type_specimen": clean_value(record.get("type_specimen")),
+    }
+
+
+def pbdb_summary(record):
+    record = normalize_pbdb_record(record)
+    status = record["pbdb_taxon_status"]
+    type_specimen = record["type_specimen"] or "-"
+    return f"{status} | {type_specimen}"
+
+
+def describe_pbdb_change(key, old_record, new_record):
+    old_record = normalize_pbdb_record(old_record)
+    new_record = normalize_pbdb_record(new_record)
+
+    parts = []
+    old_status = old_record["pbdb_taxon_status"]
+    new_status = new_record["pbdb_taxon_status"]
+    if old_status != new_status:
+        parts.append(f"status {old_status} -> {new_status}")
+
+    old_type = old_record["type_specimen"]
+    new_type = new_record["type_specimen"]
+    if old_type != new_type:
+        parts.append(f"type_specimen '{old_type or '-'}' -> '{new_type or '-'}'")
+
+    if not parts:
+        parts.append("PBDB data changed")
+    return f"{key}: " + "; ".join(parts)
 
 # --- ДЕТЕКЦИЯ МИГРАЦИЙ НЕТИПОВЫХ ВИДОВ ---
 # Сравнение основ эпитетов (same_epithet_base / has_valid_meta) живёт в
@@ -190,46 +234,64 @@ def run_final_audit():
     logger.info("--- SCRIPT START: AUDIT_TOOL ---")
     logger.info("Configuration loaded successfully")
 
-    if not os.path.exists(FINAL_CSV):
-        err = f"Final CSV not found: {FINAL_CSV}"
+    if not os.path.exists(WIKI_FAUNA_CSV):
+        err = f"Synced Wikipedia fauna CSV not found: {WIKI_FAUNA_CSV}"
         logger.error(err); print(f"[ERROR] {err}"); return
 
     # [2] ОПРЕДЕЛЕНИЕ ИСТОЧНИКОВ
     if config.USE_CUSTOM_LIST:
         source_name = config.CUSTOM_LIST_NAME
     else:
-        source_name = "target_pages.csv"
-    
+        source_name = os.path.basename(internal_config.TARGET_PAGES_CSV)
+
     snapshot_path = os.path.join(SNAPSHOT_DIR, f"{source_name.split('.')[0]}.json")
-    
-    logger.info(f"Opening final source: {os.path.abspath(FINAL_CSV)}")
+
+    logger.info(f"Opening synced Wikipedia fauna source: {os.path.abspath(WIKI_FAUNA_CSV)}")
     logger.info(f"Opening technical snapshot: {os.path.abspath(snapshot_path)}")
-    
+
     old_facts = load_json(snapshot_path)
     is_first_run = not bool(old_facts)
-    
+    had_pbdb_facts = any(str(key).startswith("PBDB:") for key in old_facts)
+
+    pbdb_available = os.path.exists(PBDB_FAUNA_FILE)
+    pbdb_index = {}
+    if pbdb_available:
+        pbdb_raw = load_json(PBDB_FAUNA_FILE)
+        if isinstance(pbdb_raw, dict):
+            for pbdb_key, pbdb_value in pbdb_raw.items():
+                if isinstance(pbdb_value, dict):
+                    pbdb_index[clean_value(pbdb_key).lower()] = pbdb_value
+            logger.info(f"Opening PBDB source: {os.path.abspath(PBDB_FAUNA_FILE)}")
+            logger.info(f"Loaded PBDB records for audit: {len(pbdb_index)}")
+        else:
+            pbdb_available = False
+            logger.error(f"PBDB source has invalid format: {PBDB_FAUNA_FILE}")
+    else:
+        logger.error(f"PBDB fauna JSON not found: {PBDB_FAUNA_FILE}; PBDB audit skipped")
+
     # Загружаем реестр удаленных (всегда приводим к формату списка)
     deleted_registry_raw = load_json(DELETED_REGISTRY)
     if isinstance(deleted_registry_raw, dict):
         deleted_registry = list(deleted_registry_raw.keys())
     else:
         deleted_registry = deleted_registry_raw
-    
+
     # [3] ПОДГОТОВКА ДАННЫХ
     current_facts = {}
     seen_in_this_session = set()
-    handled_data_keys_in_this_run = set()
+    seen_pbdb_keys = set()
     report = {'NEW': [], 'UPDATED': [], 'LOST': [], 'RESURRECTED': [], 'MIGRATED': []}
 
-    # Структурированные списки текущего прогона для матчинга миграций
     new_species = []
     lost_species = []
 
-    # Paleofile-обогащение теперь приходит в том же final_fauna.csv отдельными
-    # колонками и аудируется так же, как остальные научные данные.
-    has_old_paleofile = any(key.startswith("PALEOFIL:") for key in old_facts)
+    if not pbdb_available:
+        # Не теряем прежние PBDB-данные в снапшоте, если файл временно недоступен.
+        for old_key, old_value in old_facts.items():
+            if str(old_key).startswith("PBDB:"):
+                current_facts[old_key] = normalize_pbdb_record(old_value)
 
-    with open(FINAL_CSV, 'r', encoding='utf-8-sig') as f:
+    with open(WIKI_FAUNA_CSV, 'r', encoding='utf-8-sig') as f:
         reader = csv.DictReader(f, delimiter=';')
         # [!] Запоминаем все колонки из файла
         cols = reader.fieldnames
@@ -237,14 +299,6 @@ def run_final_audit():
 
     # Список системных колонок, которые НЕ идут в "паспорт" данных
     sys_cols = ["genus", "species", "source_genus"]
-    # Колонки, которые относятся к Роду (DATA)
-    genus_attr = ["clade", "age", "stage"]
-    # Колонки обогащения Paleofile: аудируются отдельными PALEOFIL-ключами
-    paleofile_cols = ["holotype", "horizon", "paleofile_source", "paleofile_status"]
-    has_paleofile_columns = "paleofile_status" in (cols or [])
-    if not has_paleofile_columns:
-        logger.warning("Paleofile columns missing in final CSV; Paleofile audit skipped")
-    
     total_rows = len(rows)
     logger.info(f"Detected {total_rows} species in {source_name}")
     if not config.BRIEF_CONSOLE: print(f"Total entries to process: {total_rows}")
@@ -257,44 +311,12 @@ def run_final_audit():
         g, s = row['genus'], row['species']
         page = row['source_genus']
         
-        # --- А) ОБРАБОТКА ДАННЫХ СТРАНИЦЫ (DATA) ---
-        data_key = f"DATA:{page}"
-        data_val = " | ".join([row[c] for c in genus_attr if c in row])
-        current_facts[data_key] = data_val
-        
-        if data_key not in handled_data_keys_in_this_run:
-            old_d_v = old_facts.get(data_key)
-            if old_d_v == data_val:
-                logger.info(f"[OK] {data_key}: {data_val}")
-            elif old_d_v is not None:
-                clean_msg = f"{data_key}: {old_d_v} -> {data_val}"
-                report['UPDATED'].append(clean_msg); logger.warning(f"[UPDATED] {clean_msg}")
-            else:
-                # NEW или INIT для Рода
-                if is_first_run:
-                    logger.info(f"[INIT] {data_key}: {data_val}")
-                else:
-                    # [!] Проверка: если в архиве есть виды этого рода — Род тоже RESURRECTED
-                    is_genus_res = any(name.lower().startswith(page.lower() + " ") for name in deleted_registry)
-                    
-                    clean_msg = f"{data_key}: {data_val}"
-                    if is_genus_res:
-                        report['RESURRECTED'].append(clean_msg)
-                        logger.warning(f"[RESURRECTED] {clean_msg}")
-                    else:
-                        report['NEW'].append(clean_msg)
-                        logger.warning(f"[NEW] {clean_msg}")
-            
-            seen_in_this_session.add(data_key)
-            handled_data_keys_in_this_run.add(data_key)
-
         # --- Б) ОБРАБОТКА ВИДА (SPECIES) ---
-        # Сначала собираем "паспорт" из всех колонок, которые не системные, не принадлежат Роду
-        # и не являются полями Paleofile (они аудируются отдельно ниже).
-        # Сюда автоматически попадут: status, is_type, is_extant, author, year
+        # Все научные поля вида: status, is_type, is_extant, clade, stage, age,
+        # author, year.
         species_info_list = [
             row[c] for c in cols
-            if c not in sys_cols and c not in genus_attr and c not in paleofile_cols
+            if c not in sys_cols
         ]
 
         # Ключ и итоговое значение (с страницей-источником в конце для LOST)
@@ -340,72 +362,43 @@ def run_final_audit():
                         "clean_msg": clean_msg,
                     })
 
-    # [4.1] АУДИТ PALEOFIL-ПОЛЕЙ (из объединённых колонок final_fauna.csv)
-    if has_paleofile_columns:
-        handled_paleofile_keys = set()
-        for row in rows:
-            g = str(row.get('genus') or '').strip()
-            s = str(row.get('species') or '').strip()
-            if not g or not s:
-                continue
+        # --- В) ОБРАБОТКА PBDB-ДАННЫХ ВИДА (СТАТУС И ТИПОВОЙ ОБРАЗЕЦ) ---
+        if pbdb_available:
+            pbdb_key = f"PBDB:{g}:{s}"
+            pbdb_record = pbdb_index.get(full_name.lower())
+            if pbdb_record is None:
+                logger.warning(f"{full_name}: PBDB record missing; treated as not_found")
+            pbdb_fact = normalize_pbdb_record(pbdb_record)
+            current_facts[pbdb_key] = pbdb_fact
+            seen_pbdb_keys.add(pbdb_key)
 
-            p_key = f"PALEOFIL:{g}:{s}"
-            if p_key in handled_paleofile_keys:
-                continue
-            handled_paleofile_keys.add(p_key)
-
-            p_val = " | ".join([
-                str(row.get('holotype') or '-').strip() or '-',
-                str(row.get('horizon') or '-').strip() or '-',
-                str(row.get('paleofile_status') or '-').strip() or '-',
-            ])
-            current_facts[p_key] = p_val
-            seen_in_this_session.add(p_key)
-
-            old_p_v = old_facts.get(p_key)
-            if old_p_v == p_val:
-                logger.info(f"[OK] {p_key}: {p_val}")
-            elif old_p_v is not None:
-                clean_msg = f"{p_key}: {old_p_v} -> {p_val}"
-                report['UPDATED'].append(clean_msg)
-                logger.warning(f"[UPDATED] {clean_msg}")
-            elif is_first_run or not has_old_paleofile:
-                logger.info(f"[INIT] {p_key}: {p_val}")
+            old_pbdb_v = old_facts.get(pbdb_key)
+            old_pbdb_fact = normalize_pbdb_record(old_pbdb_v) if old_pbdb_v is not None else None
+            if old_pbdb_fact is None:
+                pbdb_msg = f"{pbdb_key}: {pbdb_summary(pbdb_fact)}"
+                if is_first_run or not had_pbdb_facts:
+                    logger.info(f"[INIT] {pbdb_msg}")
+                else:
+                    report['NEW'].append(pbdb_msg)
+                    logger.warning(f"[NEW] {pbdb_msg}")
+            elif old_pbdb_fact == pbdb_fact:
+                logger.info(f"[OK] {pbdb_key}: {pbdb_summary(pbdb_fact)}")
             else:
-                clean_msg = f"{p_key}: {p_val}"
-                report['NEW'].append(clean_msg)
-                logger.warning(f"[NEW] {clean_msg}")
-    else:
-        # If the columns are unavailable, preserve the previous Paleofile facts
-        # instead of marking everything as LOST.
-        for key, value in old_facts.items():
-            if key.startswith("PALEOFIL:"):
-                current_facts[key] = value
-                seen_in_this_session.add(key)
+                pbdb_msg = describe_pbdb_change(pbdb_key, old_pbdb_fact, pbdb_fact)
+                report['UPDATED'].append(pbdb_msg)
+                logger.warning(f"[UPDATED] {pbdb_msg}")
 
-    # [5] ОБРАБОТКА ПРОПАВШИХ (Иерархический вывод в порядке снапшота)
-    all_old_keys = list(old_facts.keys()) # Берем список ключей в порядке их записи
-    seen_in_this_session = seen_in_this_session # (для контекста)
-    
-    # Собираем страницы в порядке их появления в старой памяти
+    # [5] ОБРАБОТКА ПРОПАВШИХ (в порядке снапшота)
+    all_old_keys = list(old_facts.keys())
     old_pages_ordered = []
     for k in all_old_keys:
-        if k.startswith("PALEOFIL:"):
+        if not k.startswith("SPECIES:") or k in seen_in_this_session:
             continue
-        if k not in seen_in_this_session:
-            p_name = k.split(":", 1)[1] if k.startswith("DATA:") else old_facts[k].split(" | ")[-1]
-            if p_name not in old_pages_ordered:
-                old_pages_ordered.append(p_name)
+        p_name = old_facts[k].split(" | ")[-1]
+        if p_name not in old_pages_ordered:
+            old_pages_ordered.append(p_name)
 
     for page in old_pages_ordered:
-        # 1. Сначала DATA страницы (если она пропала)
-        d_key = f"DATA:{page}"
-        if d_key in all_old_keys and d_key not in seen_in_this_session:
-            old_v = old_facts[d_key]
-            clean_msg = f"{d_key}: {old_v}"
-            report['LOST'].append(clean_msg); logger.warning(f"[LOST] {clean_msg}")
-
-        # 2. Затем все Виды этой страницы (в порядке их записи в снапшоте)
         for k in all_old_keys:
             if k.startswith("SPECIES:") and k not in seen_in_this_session:
                 if old_facts[k].split(" | ")[-1] == page:
@@ -414,8 +407,6 @@ def run_final_audit():
                     clean_msg = f"{k}: {clean_val}"
                     report['LOST'].append(clean_msg); logger.warning(f"[LOST] {clean_msg}")
 
-                    # Структурированный кандидат на миграцию (в реестр пишем позже,
-                    # после матчинга, чтобы не хоронить переехавшие виды)
                     p = k.split(":")
                     lost_species.append({
                         "key": k,
@@ -427,14 +418,14 @@ def run_final_audit():
                         "clean_msg": clean_msg,
                     })
 
-    # [5.0] ПРОПАВШИЕ PALEOFIL-ЗАПИСИ
-    if has_paleofile_columns:
-        for k in all_old_keys:
-            if not k.startswith("PALEOFIL:") or k in seen_in_this_session:
+    # [5.0] ПРОПАВШИЕ PBDB-ЗАПИСИ (статус и типовой образец)
+    if pbdb_available:
+        for old_key in all_old_keys:
+            if not str(old_key).startswith("PBDB:") or old_key in seen_pbdb_keys:
                 continue
-            clean_msg = f"{k}: {old_facts[k]}"
-            report['LOST'].append(clean_msg)
-            logger.warning(f"[LOST] {clean_msg}")
+            lost_pbdb_msg = f"{old_key}: {pbdb_summary(old_facts.get(old_key))}"
+            report['LOST'].append(lost_pbdb_msg)
+            logger.warning(f"[LOST] {lost_pbdb_msg}")
 
     # [5.1] ДЕТЕКЦИЯ МИГРАЦИЙ НЕТИПОВЫХ ВИДОВ (только LOST + NEW текущего прогона)
     migration_pairs = detect_non_type_migrations(lost_species, new_species)
@@ -500,6 +491,11 @@ def run_final_audit():
         logger.info("Deleted registry file removed (empty)")
 
     # [8] ФИНАЛЬНЫЙ ОТЧЕТ В ЛОГИ
+    if pbdb_available:
+        logger.info(
+            f"PBDB audit covered {len(seen_pbdb_keys)} species "
+            f"(status and type_specimen only)"
+        )
     logger.info("=== FINAL AUDIT REPORT ===")
     final_report_structure = [
         ('NEW DATA FOUND', report['NEW']),

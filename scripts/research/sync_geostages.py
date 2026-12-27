@@ -11,14 +11,10 @@ import internal_config
 
 # --- ПУТИ К ФАЙЛАМ ---
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-# [!] УНИФИКАЦИЯ: Используем TABLES_DIR из конфига
-DATA_ROOT = os.path.join(BASE_DIR, internal_config.TABLES_DIR)
 
-GEO_CSV = os.path.join(DATA_ROOT, "geochronology_ref.csv")
-SOURCE_CSV = os.path.join(DATA_ROOT, "raw_fauna.csv")
-# Промежуточный файл: синхронизированные ярусы. Финальный final_fauna.csv
-# собирает parse_paleofile.py, добавляя к этим данным поля Paleofile.
-SYNCED_CSV = os.path.join(DATA_ROOT, "synced_fauna.csv")
+GEO_CSV = os.path.join(BASE_DIR, internal_config.GEOCHRONOLOGY_REF_CSV)
+SOURCE_CSV = os.path.join(BASE_DIR, internal_config.WIKI_FAUNA_RAW_CSV)
+SYNCED_CSV = os.path.join(BASE_DIR, internal_config.WIKI_FAUNA_SYNCED_CSV)
 
 # Настройка логов
 LOG_FILE = os.path.join(internal_config.LOGS_DIR, "sync_geostages.log")
@@ -73,15 +69,16 @@ def sync_stages():
     stages_ref = get_geological_stages()
     if not stages_ref:
         print("[ERROR] No geochronology data loaded! Check logs.")
-        return
+        logging.error("No geochronology data loaded")
+        return False
 
     if not os.path.exists(SOURCE_CSV):
-        msg = f"Validated data file not found: {SOURCE_CSV}"
+        msg = f"Raw Wikipedia fauna file not found: {SOURCE_CSV}"
         logging.error(msg)
         print(f"[ERROR] {msg}")
-        return
+        return False
 
-    logging.info(f"Opening validated data for syncing: {SOURCE_CSV}")
+    logging.info(f"Opening raw Wikipedia fauna for syncing: {SOURCE_CSV}")
     with open(SOURCE_CSV, 'r', encoding='utf-8-sig') as f:
         csv_reader = csv.DictReader(f, delimiter=';')
         # [!] Запоминаем заголовки автоматически
@@ -93,7 +90,7 @@ def sync_stages():
     if not config.BRIEF_CONSOLE:
         print(f"Total species to process: {total}")
 
-    final_data = []
+    synced_data = []
     report_fixed = []
     report_ok = []
     report_skipped = []
@@ -113,7 +110,7 @@ def sync_stages():
             msg = f"{full_name}: SKIP (No age data)"
             logging.warning(msg)
             report_skipped.append(full_name)
-            final_data.append(row)
+            synced_data.append(row)
             continue
 
         # 2. Парсим цифры
@@ -122,7 +119,7 @@ def sync_stages():
             msg = f"{full_name}: SKIP (Parse error in age: {age_str})"
             logging.warning(msg)
             report_skipped.append(msg)
-            final_data.append(row)
+            synced_data.append(row)
             continue
 
         d_start = round(float(ages[0]), 4)
@@ -159,7 +156,7 @@ def sync_stages():
             msg = f"{full_name}: ERROR (Out of bounds: {age_str}) [{d_max}-{d_min} Ma] is outside scale [{max_limit}-{min_limit} Ma]"
             logging.error(msg)
             report_out_of_bounds.append(f"{full_name} ({age_str})")
-            final_data.append(row)
+            synced_data.append(row)
             continue
 
         # Собираем диапазон ярусов
@@ -197,9 +194,7 @@ def sync_stages():
             report_fixed.append(log_msg)
             row['stage'] = new_stage
         
-        final_data.append(row)
-
-    # 6. ЗАВЕРШЕНИЕ
+        synced_data.append(row)
 
     # 6. ЗАВЕРШЕНИЕ
     if not config.BRIEF_CONSOLE:
@@ -223,18 +218,21 @@ def sync_stages():
         logging.info(msg_err)
 
     # Сохранение
-    if final_data:
+    saved = False
+    if synced_data:
         try:
+            os.makedirs(os.path.dirname(SYNCED_CSV), exist_ok=True)
             with open(SYNCED_CSV, 'w', newline='', encoding='utf-8-sig') as f:
                 # Используем захваченные заголовки (headers)
                 writer = csv.DictWriter(f, fieldnames=headers, delimiter=';')
                 writer.writeheader()
-                writer.writerows(final_data)
+                writer.writerows(synced_data)
             
-            path_msg = f"Synced list saved to {os.path.abspath(SYNCED_CSV)}"
+            path_msg = f"Synced Wikipedia fauna saved to {os.path.abspath(SYNCED_CSV)}"
             if not config.BRIEF_CONSOLE:
                 print(path_msg)
             logging.info(path_msg)
+            saved = True
         except Exception as e:
             err_msg = f"Save failed: {e}"
             print(f"[ERROR] {err_msg}")
@@ -249,8 +247,8 @@ def sync_stages():
     if not config.BRIEF_CONSOLE:
         print("Script ended: SYNC_GEOSTAGES")
 
-    # ФИНАЛЬНЫЙ ОТЧЕТ В ЛОГИ
-    logging.info("=== FINAL DATA AUDIT REPORT ===")
+    # СВОДКА СИНХРОНИЗАЦИИ В ЛОГ
+    logging.info("=== GEO STAGE SYNC SUMMARY ===")
     
     audit_lists = [
         ('STAGES UPDATED (FIX)', report_fixed),
@@ -265,6 +263,9 @@ def sync_stages():
             logging.info(item)
 
     logging.info("--- SCRIPT END: SYNC_GEOSTAGES ---")
+    return saved
 
 if __name__ == "__main__":
-    sync_stages()
+    ok = sync_stages()
+    if not ok:
+        sys.exit(1)

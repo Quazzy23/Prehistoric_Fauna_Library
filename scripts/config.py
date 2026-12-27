@@ -6,7 +6,7 @@ sys.dont_write_bytecode = True
 # PREHISTORIC FAUNA LIBRARY (PFL)
 # USER CONFIG — ПОЛЬЗОВАТЕЛЬСКИЕ НАСТРОЙКИ
 #
-# Этот файл — «простой настройщик»: режим, список, потоки, BRIEF_CONSOLE.
+# Этот файл — «простой настройщик»: режим, список, BRIEF_CONSOLE.
 # Ничего внутреннего здесь нет.
 #
 # Внутренние константы (пути, таблицы, таксономические узлы, веса статусов),
@@ -34,10 +34,3 @@ RESEARCH_MODE = "dinosaurs"
 USE_CUSTOM_LIST = False
 CUSTOM_LIST_NAME = "test_pages.csv"
 CREATE_CUSTOM_LIST_DIR = True
-
-
-# [3] ПРОИЗВОДИТЕЛЬНОСТЬ (PERFORMANCE)
-# USE_PARALLEL: Использовать многопоточность для ускорения парсинга (ThreadPool).
-# MAX_WORKERS: Количество одновременных потоков. Рекомендуется 20.
-USE_PARALLEL = True
-MAX_WORKERS = 20

@@ -36,14 +36,14 @@ logging.info(f"Active Research Mode: [{config.RESEARCH_MODE.upper()}]")
 SCRIPTS_DIR = os.path.join(BASE_DIR, "research")
 
 PIPELINE = [
-    "fetch_taxa_list.py",          # 1. Список видов
-    "fetch_geochronology.py",      # 2. Шкала ICS
-    "parse_wiki_details.py",       # 3. Парсинг Википедии
-    "sync_geostages.py",           # 5. Синхронизация времени -> synced_fauna.csv
-    "parse_paleofile.py",          # 6. Обогащение -> единый final_fauna.csv
-    "audit_tool.py",               # 7. Аудит изменений (final_fauna.csv)
-    "build_catalog.py",            # 8. Мастер-каталог из research
-    "build_db.py"                  # 9. SQL-проекция из каталога
+    "fetch_taxa_list.py",          # 1. Список целевых страниц Wikipedia -> sources/wiki_target_pages.csv
+    "fetch_geochronology.py",      # 2. Шкала ICS -> sources/geochronology_ref.csv
+    "parse_wiki_details.py",       # 3. Виды и таксономия Wikipedia -> parsed/wiki_fauna_raw.csv, parsed/wiki_taxonomy_tree.csv
+    "sync_geostages.py",           # 4. Синхронизация ярусов -> tables/wiki_fauna_synced.csv
+    "parse_pbdb.py",               # 5. PBDB -> tables/pbdb_fauna.json
+    "audit_tool.py",               # 6. Аудит Wikipedia и PBDB (статус и типовой образец)
+    "build_catalog.py",            # 7. Мастер-каталог из research-данных
+    "build_db.py"                  # 8. SQL-проекция из каталога
 ]
 
 def run_script(script_name):

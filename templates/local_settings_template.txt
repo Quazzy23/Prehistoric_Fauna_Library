@@ -2,9 +2,6 @@
 # This file is generated automatically. It is excluded from Git.
 # Use it to configure your identity and local machine paths.
 
-# Your contact email for Wikipedia (helps avoid IP blocks)
-USER_EMAIL = "udot@.dot"
-
 # Your nickname for production credits and 'claimed_by' field
 USER_NAME = "PedrPedrovichPedrov_naebashil_mnogodrov"
 

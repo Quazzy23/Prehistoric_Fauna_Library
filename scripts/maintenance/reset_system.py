@@ -82,8 +82,56 @@ def clean_db_tables(target_mode, db_path):
     try:
         conn = sqlite3.connect(db_path)
         cursor = conn.cursor()
-        target_tables = [target_mode, f"{target_mode}_taxonomy"]
-        
+        target_tables = [
+            target_mode,
+            f"{target_mode}_taxonomy",
+        ]
+
+        old_asset_ids = set()
+        cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name=?", (target_mode,))
+        if cursor.fetchone():
+            cursor.execute(f"PRAGMA table_info([{target_mode}])")
+            cols = [r[1] for r in cursor.fetchall()]
+            if "asset_id" in cols:
+                cursor.execute(f"SELECT asset_id FROM [{target_mode}]")
+                old_asset_ids.update(
+                    str(r[0]).strip() for r in cursor.fetchall()
+                    if r and r[0] is not None and str(r[0]).strip()
+                )
+            elif "genus" in cols and "species" in cols:
+                cursor.execute(f"SELECT genus, species FROM [{target_mode}]")
+                for genus, species in cursor.fetchall():
+                    if genus and species:
+                        old_asset_ids.add(f"{genus}_{species}")
+
+        cursor.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+            (internal_config.TABLE_OCCURRENCES,),
+        )
+        if cursor.fetchone() and old_asset_ids:
+            cursor.executemany(
+                f"DELETE FROM [{internal_config.TABLE_OCCURRENCES}] WHERE asset_id = ?",
+                [(asset_id,) for asset_id in sorted(old_asset_ids)],
+            )
+            print(
+                f"removed: DB occurrences for {len(old_asset_ids)} assets of '{target_mode}' "
+                f"in {os.path.basename(db_path)}"
+            )
+            cursor.execute(f"SELECT COUNT(*) FROM [{internal_config.TABLE_OCCURRENCES}]")
+            if cursor.fetchone()[0] == 0:
+                cursor.execute(f"DROP TABLE [{internal_config.TABLE_OCCURRENCES}]")
+                try:
+                    cursor.execute(
+                        "DELETE FROM sqlite_sequence WHERE name = ?",
+                        (internal_config.TABLE_OCCURRENCES,),
+                    )
+                except:
+                    pass
+                print(
+                    f"removed: empty DB table '{internal_config.TABLE_OCCURRENCES}' "
+                    f"in {os.path.basename(db_path)}"
+                )
+
         for t_name in target_tables:
             cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name=?", (t_name,))
             if cursor.fetchone():
@@ -125,7 +173,11 @@ def get_existing_research_modes():
             cursor = conn.cursor()
             cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name != ?", (internal_config.TABLE_GEOLOGY,))
             for row in cursor.fetchall():
-                mode_clean = row[0].replace('_taxonomy', '')
+                mode_clean = row[0]
+                if mode_clean == internal_config.TABLE_OCCURRENCES:
+                    continue
+                if mode_clean.endswith("_taxonomy"):
+                    mode_clean = mode_clean[:-len("_taxonomy")]
                 existing.add(mode_clean)
             conn.close()
         except:

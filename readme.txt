@@ -43,7 +43,6 @@ PFL — научный ETL-пайплайн и DAM-система для 3D-ре
    Откройте scripts/local_settings.py и заполните:
    - USER_NAME    — ваше имя в PFL
    - CURATORS     — список кураторов
-   - USER_EMAIL   — контакт для User-Agent Википедии
    - BLENDER_PATH — полный путь к blender.exe
    - HF_TOKEN     — токен Hugging Face (если используете HF)
 
@@ -53,11 +52,10 @@ PFL — научный ETL-пайплайн и DAM-система для 3D-ре
    - USE_CUSTOM_LIST    — True: только custom_lists/<CUSTOM_LIST_NAME>,
                           False: полный обход Википедии
    - CUSTOM_LIST_NAME   — имя тестового списка (taxon;url)
-   - USE_PARALLEL       — многопоточный парсинг
-   - MAX_WORKERS        — число потоков (при частых 429 снизьте)
    - BRIEF_CONSOLE      — краткий вывод в консоль
 
-   Внутренние пути и константы лежат в scripts/internal_config.py.
+   Внутренние пути, константы и настройки производительности
+   (USE_PARALLEL, MAX_WORKERS) лежат в scripts/internal_config.py.
    Их трогать не нужно.
 
 ------------------------------------------------------------------------
@@ -66,21 +64,27 @@ PFL — научный ETL-пайплайн и DAM-система для 3D-ре
    python scripts/pipeline_research.py
 
 Шаги пайплайна:
-   1. fetch_taxa_list.py    — target_pages.csv
-   2. fetch_geochronology.py— geochronology_ref.csv
-   3. parse_wiki_details.py — raw_fauna.csv, taxonomic_tree.csv,
-                              known_migrations.json
-   4. sync_geostages.py     — synced_fauna.csv (промежуточный)
-   5. parse_paleofile.py    — final_fauna.csv (единый обогащённый)
-   6. audit_tool.py         — project_history.txt, deleted_registry.json
-   7. build_catalog.py      — catalog/<mode>.json (мастер-каталог)
-   8. build_db.py           — database/prehistoric_library.sqlite,
-                              database/sql/queries.sql
+   1. fetch_taxa_list.py     — sources/wiki_target_pages.csv
+   2. fetch_geochronology.py — sources/geochronology_ref.csv
+   3. parse_wiki_details.py  — parsed/wiki_fauna_raw.csv,
+                               parsed/wiki_taxonomy_tree.csv
+   4. sync_geostages.py      — tables/wiki_fauna_synced.csv
+   5. parse_pbdb.py          — tables/pbdb_fauna.json (статус, тип, находки PBDB);
+                               полный лог по видам и находкам — parse_pbdb.log
+   6. audit_tool.py          — project_history.txt, deleted_registry.json;
+                               сравнение Wikipedia + PBDB (статус, тип)
+   7. build_catalog.py       — catalog/<mode>.json (мастер-каталог)
+   8. build_db.py            — database/prehistoric_library.sqlite,
+                               database/sql/queries.sql
 
 РЕЗУЛЬТАТ:
-   - catalog/<mode>.json               — мастер-каталог (истина по видам)
-   - research_data/<mode>/tables/      — research-таблицы
+   - catalog/<mode>.json                 — мастер-каталог (истина по видам)
+   - research_data/<mode>/sources/       — внешние списки и справочники
+   - research_data/<mode>/parsed/        — первичные результаты парсинга
+   - research_data/<mode>/tables/        — синхронизированные research-таблицы
+                                           и pbdb_fauna.json
    - database/prehistoric_library.sqlite — производная SQL-проекция
+     (таблицы видов, occurrences, таксономии и геохронологии)
 
 ------------------------------------------------------------------------
 ЗАПУСК PFL (DAM)

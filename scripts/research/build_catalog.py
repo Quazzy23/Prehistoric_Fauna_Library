@@ -13,9 +13,9 @@ import config
 import internal_config
 
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-DATA_ROOT = os.path.join(BASE_DIR, internal_config.TABLES_DIR)
 
-INPUT_CSV = os.path.join(DATA_ROOT, "final_fauna.csv")
+INPUT_CSV = os.path.join(BASE_DIR, internal_config.WIKI_FAUNA_SYNCED_CSV)
+PBDB_DATA_PATH = os.path.join(BASE_DIR, internal_config.PBDB_FAUNA_JSON)
 CATALOG_PATH = os.path.join(BASE_DIR, internal_config.MASTER_CATALOG)
 MIGRATIONS_FILE = os.path.join(BASE_DIR, internal_config.MIGRATIONS_FILE)
 
@@ -39,6 +39,42 @@ def clean(val):
     return "" if s == "-" else s
 
 
+def to_float_or_none(val):
+    if val is None:
+        return None
+    s = str(val).strip()
+    if not s or s == "-":
+        return None
+    try:
+        return float(s)
+    except (TypeError, ValueError):
+        return None
+
+
+def normalize_occurrence(occ):
+    if not isinstance(occ, dict):
+        return None
+    result = {}
+    for field in internal_config.PBDB_OCCURRENCE_FIELDS:
+        value = occ.get(field)
+        if field in ("lat", "lng", "paleolat", "paleolng"):
+            result[field] = to_float_or_none(value)
+        else:
+            result[field] = clean(value)
+    return result
+
+
+def normalize_occurrences(value):
+    if not isinstance(value, list):
+        return []
+    result = []
+    for occ in value:
+        normalized = normalize_occurrence(occ)
+        if normalized is not None:
+            result.append(normalized)
+    return result
+
+
 def make_default_entry(genus, species):
     return {
         "asset_id": f"{genus}_{species}",
@@ -48,11 +84,6 @@ def make_default_entry(genus, species):
         "m_status": "free",
         "stage": "skeletal",
         "claimed_by": "",
-        "base_specimen": "",
-        "scale_specimen": "",
-        "length": None,
-        "volume": None,
-        "mass": None,
         "skeletal_by": "",
         "mesh_by": "",
         "texture_by": "",
@@ -63,6 +94,8 @@ def make_default_entry(genus, species):
         "is_archived": False,
         # research
         "taxon_status": "",
+        "pbdb_taxon_status": "",
+        "type_specimen": "",
         "is_type": False,
         "is_extant": "",
         "clade": "",
@@ -71,8 +104,7 @@ def make_default_entry(genus, species):
         "author": "",
         "year": None,
         "source_genus": "",
-        "holotype": "",
-        "horizon": "",
+        "occurrences": [],
     }
 
 
@@ -91,14 +123,25 @@ def normalize_entry(entry, genus, species):
 
     for key, default_val in defaults.items():
         if key not in entry or entry[key] is None:
-            if key not in ("length", "volume", "mass", "year"):
+            if key != "year":
                 entry[key] = default_val
         elif key in ("m_status", "stage") and str(entry[key]).strip() in ("", "-"):
             entry[key] = default_val
 
-    for key in ("length", "volume", "mass", "year"):
-        if key not in entry:
-            entry[key] = None
+    for obsolete_key in (
+        "wiki_age",
+        "base_specimen", "scale_specimen", "length", "volume", "mass",
+        "holotype", "paratype", "neotype", "lectotype", "syntype",
+        "horizon", "paleofile_age", "locality",
+    ):
+        entry.pop(obsolete_key, None)
+
+    entry["pbdb_taxon_status"] = clean(entry.get("pbdb_taxon_status"))
+    entry["type_specimen"] = clean(entry.get("type_specimen"))
+    entry["occurrences"] = normalize_occurrences(entry.get("occurrences"))
+
+    if "year" not in entry:
+        entry["year"] = None
 
     ordered = {}
     for key in defaults:
@@ -151,47 +194,6 @@ def find_migrated_entry(genus, species, migrations, old_catalog_dict, consumed_k
     return None, None
 
 
-def load_paleofile_data(path):
-    """Loads Paleofile enrichment from the merged final CSV keyed by (genus, species)."""
-    data = {}
-    if not os.path.exists(path):
-        return data
-
-    try:
-        with open(path, "r", encoding="utf-8-sig") as f:
-            reader = csv.DictReader(f, delimiter=";")
-            for row in reader:
-                genus = clean(row.get("genus"))
-                species = clean(row.get("species"))
-                if not genus or not species:
-                    continue
-                if clean(row.get("paleofile_status")) != "found":
-                    continue
-                key = (genus.lower(), species.lower())
-                data[key] = {
-                    "holotype": clean(row.get("holotype")),
-                    "horizon": clean(row.get("horizon")),
-                }
-    except Exception as e:
-        logging.warning(f"Failed to read Paleofile fields from final CSV: {e}")
-
-    return data
-
-
-def apply_paleofile_fields(entry, paleofile_row):
-    # Remove fields deprecated by older Paleofile schema versions.
-    entry.pop("paleofile_age", None)
-    entry.pop("locality", None)
-
-    if not paleofile_row:
-        return
-
-    for key in ("holotype", "horizon"):
-        value = clean(paleofile_row.get(key))
-        if value:
-            entry[key] = value
-
-
 def apply_research_fields(entry, row):
     entry["taxon_status"] = clean(row.get("status"))
     entry["is_type"] = clean(row.get("is_type")).lower() == "true"
@@ -205,6 +207,18 @@ def apply_research_fields(entry, row):
     entry["year"] = int(y.group(0)) if y else None
 
     entry["source_genus"] = clean(row.get("source_genus"))
+
+
+def apply_pbdb_fields(entry, pbdb_entry):
+    if not isinstance(pbdb_entry, dict):
+        entry["pbdb_taxon_status"] = "not_found"
+        entry["type_specimen"] = ""
+        entry["occurrences"] = []
+        return
+
+    entry["pbdb_taxon_status"] = clean(pbdb_entry.get("pbdb_taxon_status")) or "not_found"
+    entry["type_specimen"] = clean(pbdb_entry.get("type_specimen"))
+    entry["occurrences"] = normalize_occurrences(pbdb_entry.get("occurrences"))
 
 
 def build_catalog():
@@ -237,6 +251,12 @@ def build_catalog():
     else:
         logger.info(f"Migrations file not found, starting empty: {os.path.abspath(MIGRATIONS_FILE)}")
 
+    pbdb_available = os.path.exists(PBDB_DATA_PATH)
+    if pbdb_available:
+        logger.info(f"Opening PBDB data: {os.path.abspath(PBDB_DATA_PATH)}")
+    else:
+        logger.info(f"PBDB data not found, keeping existing PBDB fields: {os.path.abspath(PBDB_DATA_PATH)}")
+
     try:
         with open(INPUT_CSV, 'r', encoding='utf-8-sig') as f:
             rows = list(csv.DictReader(f, delimiter=';'))
@@ -256,8 +276,14 @@ def build_catalog():
     if not isinstance(migrations, dict):
         migrations = {}
 
-    paleofile_data = load_paleofile_data(INPUT_CSV)
-    logger.info(f"Paleofile enrichment records: {len(paleofile_data)}")
+    pbdb_index = {}
+    if pbdb_available:
+        pbdb_raw = load_json_safe(PBDB_DATA_PATH, {})
+        if isinstance(pbdb_raw, dict):
+            for pbdb_key, pbdb_value in pbdb_raw.items():
+                if isinstance(pbdb_value, dict):
+                    pbdb_index[clean(pbdb_key).lower()] = pbdb_value
+        logger.info(f"Loaded PBDB records: {len(pbdb_index)}")
 
     logger.info(f"Existing catalog entries: {len(old_catalog)}")
     logger.info(f"Known migrations: {len(migrations)}")
@@ -314,7 +340,8 @@ def build_catalog():
                 logger.info(f"[NEW] {genus} {species}")
 
         apply_research_fields(entry, row)
-        apply_paleofile_fields(entry, paleofile_data.get((genus.lower(), species.lower())))
+        if pbdb_available:
+            apply_pbdb_fields(entry, pbdb_index.get(key))
         new_catalog.append(normalize_entry(entry, genus, species))
         stats["total"] += 1
 

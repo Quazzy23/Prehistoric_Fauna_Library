@@ -6,7 +6,7 @@ sys.dont_write_bytecode = True
 # PREHISTORIC FAUNA LIBRARY (PFL)
 # MIGRATION UTILS — общие помощники сопоставления научных миграций.
 #
-# Используются парсером (parse_wiki_details.py) и аудитом (audit_tool.py),
+# Используются аудитом (audit_tool.py) и legacy-парсером (parse_wiki_details.py),
 # чтобы оба механизма сравнивали видовые эпитеты одинаково.
 #
 # ========================================================================

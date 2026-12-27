@@ -4,43 +4,37 @@ sys.dont_write_bytecode = True
 import os
 import re
 import csv
-import copy
+import html
 import json
 import time
 import logging
 import threading
 import requests
-from bs4 import BeautifulSoup
-from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urlparse, parse_qs, unquote
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # Подтягиваем конфигурацию проекта
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 import config
 import internal_config
-import local_settings
 from migration_utils import same_epithet_base, has_valid_meta
 
 # --- ПУТИ И НАСТРОЙКИ ---
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
-DATA_ROOT = os.path.join(BASE_DIR, internal_config.TABLES_DIR)
-INPUT_CSV = os.path.join(DATA_ROOT, "target_pages.csv")
-OUTPUT_FILE = os.path.join(DATA_ROOT, "raw_fauna.csv")
-CLASSIFICATION_FILE = os.path.join(DATA_ROOT, "taxonomic_tree.csv")
-GEO_REF_CSV = os.path.join(DATA_ROOT, "geochronology_ref.csv")
+INPUT_CSV = os.path.join(BASE_DIR, internal_config.TARGET_PAGES_CSV)
+OUTPUT_FILE = os.path.join(BASE_DIR, internal_config.WIKI_FAUNA_RAW_CSV)
+CLASSIFICATION_FILE = os.path.join(BASE_DIR, internal_config.WIKI_TAXONOMY_TREE_CSV)
+GEO_REF_CSV = os.path.join(BASE_DIR, internal_config.GEOCHRONOLOGY_REF_CSV)
 
 MIGRATIONS_FILE = os.path.join(BASE_DIR, internal_config.MIGRATIONS_FILE)
 
-# Настройка системного лог-файла в AppData
 LOG_FILE = os.path.join(internal_config.LOGS_DIR, "parse_wiki_details.log")
 os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
 
-# [!] РЕЖИМ ЛОГИРОВАНИЯ
 BUFFER_LOGS = True
 
-# Потокобезопасные структуры данных и замки
-current_session_facts = {}
 data_lock = threading.Lock()
 log_lock = threading.Lock()
 
@@ -54,26 +48,504 @@ logging.basicConfig(
 )
 
 BASE_WIKI_URL = internal_config.BASE_WIKI_URL
-USER_EMAIL = local_settings.USER_EMAIL
-HEADERS = {'User-Agent': f'PrehistoricFaunaLibrary/2.0 (mailto:{USER_EMAIL})'}
+API_URL = f"{BASE_WIKI_URL}/w/api.php"
+HEADERS = {
+    'User-Agent': f'PrehistoricFaunaLibrary/2.0 ({internal_config.USER_AGENT_CONTACT})'
+}
 
-USE_PARALLEL = config.USE_PARALLEL
-MAX_WORKERS = config.MAX_WORKERS
-WIKI_TIMEOUT = 10
+USE_PARALLEL = internal_config.USE_PARALLEL
+MAX_WORKERS = internal_config.MAX_WORKERS
+WIKI_TIMEOUT = 20
 MISSING_VAL = "-"
 
+MAX_API_ATTEMPTS = 6
+WIKI_UNAVAILABLE_AFTER = 5
+MIN_API_INTERVAL = 0.1
+PAGE_BATCH_SIZE = 50
+PREFETCH_WORKERS = min(8, MAX_WORKERS) if USE_PARALLEL and MAX_WORKERS > 1 else 1
+TAXONOMY_PREFIX = "Template:Taxonomy/"
+TAXOBOX_TEMPLATES = ("Automatic taxobox", "Speciesbox")
+RANGE_TEMPLATES = {"fossil range", "fossilrange", "geological range", "period fossil range"}
+LIST_TEMPLATES = {"collapsible list", "species list", "plainlist", "ubl", "unbulleted list", "hlist"}
+DROP_TEMPLATES = {"efn", "refn", "notelist", "citation needed", "cn", "r", "ref", "sfn", "sfnp", "harv", "harvnb", "harvp"}
+
 total_bytes_downloaded = 0
+last_api_request = 0.0
+api_lock = threading.Lock()
+site_state_lock = threading.Lock()
+site_failure_count = 0
+site_unavailable_reason = None
+PAGE_CACHE = {}
+_console_progress_width = 0
+
+
+def _console_progress(message):
+    global _console_progress_width
+    if config.BRIEF_CONSOLE:
+        return
+    padded = message + " " * max(0, _console_progress_width - len(message))
+    sys.stdout.write("\r" + padded)
+    sys.stdout.flush()
+    _console_progress_width = len(message)
+
+
+def _end_console_progress():
+    global _console_progress_width
+    if config.BRIEF_CONSOLE or _console_progress_width == 0:
+        return
+    sys.stdout.write("\n")
+    sys.stdout.flush()
+    _console_progress_width = 0
+
+
+class WikiUnavailableError(RuntimeError):
+    pass
+
+
+def _check_wiki_available():
+    with site_state_lock:
+        if site_unavailable_reason:
+            raise WikiUnavailableError(site_unavailable_reason)
+
+
+def _mark_wiki_reachable():
+    global site_failure_count
+    with site_state_lock:
+        if not site_unavailable_reason:
+            site_failure_count = 0
+
+
+def _mark_wiki_failure(context, reason):
+    global site_failure_count, site_unavailable_reason
+    with site_state_lock:
+        if site_unavailable_reason:
+            raise WikiUnavailableError(site_unavailable_reason)
+        site_failure_count += 1
+        if site_failure_count >= WIKI_UNAVAILABLE_AFTER:
+            site_unavailable_reason = (
+                f"Wikipedia is not responding after {site_failure_count} consecutive failed attempts "
+                f"(last error: {context}: {reason}). Try again later."
+            )
+            raise WikiUnavailableError(site_unavailable_reason)
+
+
+COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
+REF_RE = re.compile(r"<ref\b[^>]*/\s*>|<ref\b[^>]*>.*?</ref\s*>", re.I | re.S)
+EXTINCT_TEMPLATE_RE = re.compile(r"\{\{\s*extinct\b[^{}]*\}\}", re.I)
+EMPHASIS_RE = re.compile(r"'''''(.*?)'''''|'''(.*?)'''|''(.*?)''", re.S)
 
 
 # ========================================================================
-# [1] КЛАСС ИЗВЛЕЧЕНИЯ ГЕОХРОНОЛОГИИ (TEMPORAL RANGE EXTRACTOR)
+# [0] WIKITEXT HELPERS
+# ========================================================================
+
+def strip_noise(text):
+    """Убирает HTML-комментарии и ссылки <ref> из викитекста."""
+    if not text:
+        return ""
+    text = COMMENT_RE.sub("", str(text))
+    while True:
+        new_text = REF_RE.sub("", text)
+        if new_text == text:
+            return new_text
+        text = new_text
+
+
+def has_extinct_template(text):
+    """Проверяет наличие маркера вымирания {{extinct}} в викитексте."""
+    if not text:
+        return False
+    return bool(EXTINCT_TEMPLATE_RE.search(strip_noise(text)))
+
+
+def find_balanced_template_end(text, start):
+    """Возвращает индекс сразу после закрывающих }} шаблона."""
+    i = start
+    depth = 0
+    while i < len(text) - 1:
+        pair = text[i:i + 2]
+        if pair == "{{":
+            depth += 1
+            i += 2
+            continue
+        if pair == "}}":
+            depth -= 1
+            i += 2
+            if depth == 0:
+                return i
+            continue
+        i += 1
+    return -1
+
+
+def split_top_level(text, separator="|"):
+    """Делит строку по разделителю, игнорируя вложенные {{...}} и [[...]]."""
+    parts = []
+    buffer = []
+    brace_depth = 0
+    bracket_depth = 0
+    i = 0
+    while i < len(text):
+        pair = text[i:i + 2]
+        if pair == "{{":
+            brace_depth += 1
+            buffer.append(pair)
+            i += 2
+            continue
+        if pair == "}}" and brace_depth:
+            brace_depth -= 1
+            buffer.append(pair)
+            i += 2
+            continue
+        if pair == "[[":
+            bracket_depth += 1
+            buffer.append(pair)
+            i += 2
+            continue
+        if pair == "]]" and bracket_depth:
+            bracket_depth -= 1
+            buffer.append(pair)
+            i += 2
+            continue
+        if text[i] == separator and brace_depth == 0 and bracket_depth == 0:
+            parts.append("".join(buffer))
+            buffer = []
+        else:
+            buffer.append(text[i])
+        i += 1
+    parts.append("".join(buffer))
+    return parts
+
+
+def parse_template_args(parts):
+    named = {}
+    positional = []
+    for part in parts:
+        eq = -1
+        depth = 0
+        i = 0
+        while i < len(part):
+            if part.startswith("{{", i):
+                depth += 1
+                i += 2
+                continue
+            if part.startswith("}}", i) and depth:
+                depth -= 1
+                i += 2
+                continue
+            if part[i] == "=" and depth == 0:
+                eq = i
+                break
+            i += 1
+        if eq != -1 and re.fullmatch(r"\s*[\w\- ]+\s*", part[:eq]):
+            named[part[:eq].strip()] = part[eq + 1:].strip()
+        else:
+            positional.append(part.strip())
+    return named, positional
+
+
+def extract_taxobox(wikitext):
+    """Находит и вырезает {{Automatic taxobox ...}} или {{Speciesbox ...}}."""
+    cleaned = strip_noise(wikitext)
+    matches = []
+    for name in TAXOBOX_TEMPLATES:
+        m = re.search(r"\{\{\s*" + re.escape(name) + r"\s*(?=\||\}\})", cleaned, re.I)
+        if m:
+            matches.append((m.start(), name))
+    if not matches:
+        return None, None
+    matches.sort(key=lambda item: (item[0], 0 if item[1].lower() == "automatic taxobox" else 1))
+    pos, name = matches[0]
+    end = find_balanced_template_end(cleaned, pos)
+    if end == -1:
+        return name, None
+    return name, cleaned[pos:end]
+
+
+def parse_taxobox_params(taxobox_wikitext):
+    inner = taxobox_wikitext[2:-2]
+    parts = split_top_level(inner, "|")
+    named, _ = parse_template_args(parts[1:])
+    return named
+
+
+def parse_taxonomy_template(content):
+    cleaned = strip_noise(content)
+    match = re.search(r"\{\{\s*Don['’]?t edit this line", cleaned, re.I)
+    if not match:
+        match = re.search(r"\{\{", cleaned)
+    if not match:
+        return {}
+    end = find_balanced_template_end(cleaned, match.start())
+    if end == -1:
+        return {}
+    raw = cleaned[match.start():end]
+    parts = split_top_level(raw[2:-2], "|")
+    named, _ = parse_template_args(parts[1:])
+    return {key.strip().lower().replace(" ", "_"): value.strip() for key, value in named.items()}
+
+
+def is_ma_number(value):
+    compact = re.sub(r"\s+", "", value)
+    return bool(re.fullmatch(r"[~≈]?\d+(?:\.\d+)?\??", compact))
+
+
+def render_range_template(name, positional):
+    values = [wikitext_to_text(value).strip() for value in positional]
+    if name == "period fossil range":
+        return (values[0] + " ") if values else ""
+    if not values:
+        return ""
+    first = values[0]
+    second = values[1] if len(values) > 1 else ""
+    if is_ma_number(first) or (second and is_ma_number(second)):
+        if second and is_ma_number(second):
+            if first == second:
+                return f"{first} Ma "
+            return f"{first}–{second} Ma "
+        return f"{first} Ma "
+    if second and second != first:
+        return f"{first}–{second} "
+    return first + " "
+
+
+def render_link(inner):
+    inner = inner.strip()
+    if "|" in inner:
+        target, label = inner.split("|", 1)
+    else:
+        target, label = inner, inner
+    if target.strip().lower().startswith(("file:", "image:", "category:")):
+        return ""
+    if target.strip().startswith("#") and label == target:
+        label = target.lstrip("#")
+    return wikitext_to_text(label.replace("_", " "))
+
+
+def render_template(raw_template):
+    inner = raw_template[2:-2]
+    parts = split_top_level(inner, "|")
+    if not parts:
+        return ""
+    name = re.sub(r"\s+", " ", parts[0].strip().replace("_", " ")).lower()
+    named_raw, positional = parse_template_args(parts[1:])
+    named = {key.lower(): value for key, value in named_raw.items()}
+
+    if name == "extinct":
+        return "†"
+    if name == "small":
+        return wikitext_to_text(positional[0]) if positional else ""
+    if name in ("nowrap", "nobr", "no break"):
+        return wikitext_to_text(positional[0]) if positional else ""
+    if name.startswith("lang"):
+        if name == "lang" and len(positional) >= 2:
+            return wikitext_to_text(positional[-1])
+        return wikitext_to_text(positional[0]) if positional else ""
+    if name == "abbr":
+        return wikitext_to_text(positional[0]) if positional else ""
+    if name in RANGE_TEMPLATES:
+        return render_range_template(name, positional)
+    if name in DROP_TEMPLATES:
+        return ""
+    if positional:
+        return wikitext_to_text(positional[0])
+    if "text" in named:
+        return wikitext_to_text(named["text"])
+    return ""
+
+
+def wikitext_to_text(text):
+    """Преобразует викитекст в чистый текст без промежуточного HTML."""
+    if not text:
+        return ""
+    text = strip_noise(text)
+    output = []
+    i = 0
+    while i < len(text):
+        if text.startswith("{{", i):
+            end = find_balanced_template_end(text, i)
+            if end == -1:
+                output.append(text[i:])
+                break
+            output.append(render_template(text[i:end]))
+            i = end
+            continue
+        if text.startswith("[[", i):
+            end = text.find("]]", i + 2)
+            if end == -1:
+                output.append(text[i:])
+                break
+            output.append(render_link(text[i + 2:end]))
+            i = end + 2
+            continue
+        output.append(text[i])
+        i += 1
+
+    result = "".join(output)
+    result = re.sub(r"'''''(.*?)'''''", r"\1", result, flags=re.S)
+    result = re.sub(r"'''(.*?)'''", r"\1", result, flags=re.S)
+    result = re.sub(r"''(.*?)''", r"\1", result, flags=re.S)
+    result = re.sub(r"<br\s*/?>", " ", result, flags=re.I)
+    result = re.sub(r"<[^>]+>", "", result)
+    result = html.unescape(result)
+    return re.sub(r"\s+", " ", result).strip()
+
+
+def strip_metadata_blocks(text):
+    """Убирает блоки <small>, {{small|...}} и мелкий шрифт перед поиском курсива."""
+    text = re.sub(r"<small\b[^>]*>.*?</small\s*>", " ", text, flags=re.I | re.S)
+    text = re.sub(r"<span\b[^>]*font-size[^>]*>.*?</span\s*>", " ", text, flags=re.I | re.S)
+    while True:
+        match = re.search(r"\{\{\s*small\s*\|", text, re.I)
+        if not match:
+            return text
+        end = find_balanced_template_end(text, match.start())
+        if end == -1:
+            return text
+        text = text[:match.start()] + " " + text[end:]
+
+
+def extract_italic_names(wikitext):
+    """Возвращает тексты курсивных фрагментов викитекста без метаданных."""
+    if not wikitext:
+        return []
+    cleaned = strip_metadata_blocks(strip_noise(wikitext))
+    tokens = []
+    for match in EMPHASIS_RE.finditer(cleaned):
+        if match.group(1) is not None:
+            content = match.group(1)
+        elif match.group(2) is not None:
+            continue
+        else:
+            content = match.group(3)
+        token = wikitext_to_text(content).replace("†", "").replace("?", "").strip()
+        if any(ch.isalpha() for ch in token):
+            tokens.append(token)
+    return tokens
+
+
+def remove_emphasis_wikitext(text):
+    if not text:
+        return ""
+    text = re.sub(r"'''''(.*?)'''''", " ", text, flags=re.S)
+    text = re.sub(r"'''(.*?)'''", " ", text, flags=re.S)
+    text = re.sub(r"''(.*?)''", " ", text, flags=re.S)
+    return text
+
+
+def extract_small_wikitext(text):
+    """Возвращает содержимое первого <small> или {{small|...}}."""
+    text = strip_noise(text)
+    match = re.search(r"<small\b[^>]*>(.*?)</small\s*>", text, flags=re.I | re.S)
+    if match:
+        return match.group(1)
+    match = re.search(r"\{\{\s*small\s*\|", text, re.I)
+    if match:
+        end = find_balanced_template_end(text, match.start())
+        if end != -1:
+            raw = text[match.start():end]
+            parts = split_top_level(raw[2:-2], "|")
+            named, positional = parse_template_args(parts[1:])
+            if positional:
+                return positional[0]
+            if "1" in named:
+                return named["1"]
+    return None
+
+
+def extract_plain_species_name(wikitext):
+    if "''" not in (wikitext or ""):
+        return []
+    cleaned = strip_metadata_blocks(strip_noise(wikitext or ""))
+    plain = wikitext_to_text(cleaned)
+    plain = plain.replace("'", "").replace("’", "")
+    plain = re.sub(r"[†?]", " ", plain)
+    plain = re.sub(r"\s+", " ", plain).strip()
+    match = re.match(r"([A-Z][A-Za-z-]*\.?)\s+([a-z][a-z-]+)\b", plain)
+    return [match.group(0)] if match else []
+
+
+def extract_synonym_authority(synonyms_wikitext, species_epithet):
+    if not synonyms_wikitext or not species_epithet:
+        return ""
+    epithet = species_epithet.lower()
+    for line in str(synonyms_wikitext).splitlines():
+        if epithet not in line.lower():
+            continue
+        small = extract_small_wikitext(line)
+        if small and re.search(r'\b\d{4}[a-z]?\b', small):
+            return small
+    return ""
+
+
+def determine_article_status(wikitext):
+    _, taxobox = extract_taxobox(wikitext or "")
+    body = wikitext.replace(taxobox, "", 1) if taxobox else (wikitext or "")
+    lead = body.split("\n==", 1)[0]
+    lead = wikitext_to_text(lead)
+    if re.search(r'\b(?:nomen dubium|dubious species|doubtful species|species inquirenda)\b', lead, re.I):
+        return "dubious"
+    return None
+
+
+def split_subdivision_items(subdivision):
+    text = (subdivision or "").strip()
+    if not text:
+        return []
+    chunks = text.splitlines()
+    if text.startswith("{{"):
+        end = find_balanced_template_end(text, 0)
+        if end == len(text):
+            parts = split_top_level(text[2:-2], "|")
+            name = re.sub(r"\s+", " ", parts[0].strip().replace("_", " ")).lower() if parts else ""
+            if name in LIST_TEMPLATES:
+                _, positional = parse_template_args(parts[1:])
+                if positional:
+                    chunks = []
+                    idx = 0
+                    while idx < len(positional):
+                        item = str(positional[idx])
+                        if (
+                            name == "species list"
+                            and idx + 1 < len(positional)
+                            and "''" in item
+                            and "''" not in str(positional[idx + 1])
+                        ):
+                            item = f"{item} {positional[idx + 1]}"
+                            idx += 1
+                        chunks.extend(item.splitlines())
+                        idx += 1
+    entries = []
+    for chunk in chunks:
+        line = re.sub(r"^\s*[*#:]+\s*", "", chunk).strip()
+        if line:
+            entries.append(line)
+    return entries
+
+
+def clean_text(raw_text):
+    """Очищает строку от пометок вымирания, кавычек и лишних скобок."""
+    if not raw_text:
+        return ""
+    text = re.sub(r'[†\?\"“”\(\)\[\]]', '', raw_text)
+    text = re.sub(r'\s+', ' ', text)
+    return text.strip(" ,.:;")
+
+
+def clean_param(text):
+    plain = wikitext_to_text(text or "")
+    plain = re.sub(r"[†?]", "", plain)
+    return re.sub(r"\s+", " ", plain).strip(" ,.;:")
+
+
+# ========================================================================
+# [1] ИЗВЛЕЧЕНИЕ ГЕОХРОНОЛОГИИ
 # ========================================================================
 
 class TemporalRangeExtractor:
     """
     Автономный экстрактор датировок и ярусов:
-    - Загружает канонические ярусы и эпохи из geochronology_ref.csv.
-    - Учитывает флаг config.INCLUDE_UNCERTAIN_STAGES.
+    - Загружает канонические ярусы и эпохи из sources/geochronology_ref.csv.
     - Маскирует скобки и раскрывает связки (Mid-Late).
     - Корректно понимает даты со знаками вопроса (~145? Ma).
     """
@@ -83,7 +555,7 @@ class TemporalRangeExtractor:
     def _load_ics_hierarchy(self, csv_path):
         stages = set()
         epochs_and_periods = set()
-        
+
         if not os.path.exists(csv_path):
             return stages, epochs_and_periods
 
@@ -93,10 +565,10 @@ class TemporalRangeExtractor:
                 p = row.get('period', '').strip()
                 ep = row.get('epoch', '').strip()
                 st = row.get('stage', '').strip()
-                
+
                 if st and st not in ["-", "Late", "Early", "Middle", "Upper", "Lower"]:
                     stages.add(st)
-                    
+
                 if p and p != "-":
                     epochs_and_periods.add(p)
                     for mod in ["Early", "Middle", "Late"]:
@@ -119,8 +591,10 @@ class TemporalRangeExtractor:
     def _expand_shorthand_ranges(self, text):
         text = re.sub(r'\bMid\b', 'Middle', text, flags=re.IGNORECASE)
         pattern = r'\b(Early|Middle|Late|Upper|Lower)\s*(?:to|[-–—])\s*(Early|Middle|Late|Upper|Lower)\s+([A-Za-z]+)\b'
+
         def repl(m):
             return f"{m.group(1)} {m.group(3)} - {m.group(2)} {m.group(3)}"
+
         return re.sub(pattern, repl, text, flags=re.IGNORECASE)
 
     def _extract_stages_from_text(self, text_segment):
@@ -131,7 +605,7 @@ class TemporalRangeExtractor:
             pattern = r'\b' + re.escape(st) + r'\b'
             for m in re.finditer(pattern, text_segment, re.IGNORECASE):
                 matches_with_pos.append((m.start(), st))
-                
+
         matches_with_pos.sort(key=lambda x: x[0])
         for _, st in matches_with_pos:
             if st not in found:
@@ -144,261 +618,360 @@ class TemporalRangeExtractor:
         return None
 
     def _resolve_single_time_unit(self, text_part):
-      # 1. Если есть запятая (например, "Late Cretaceous, Maastrichtian" или "Middle Jurassic, Bathonian")
-      if ',' in text_part:
-        sub_parts = [p.strip() for p in text_part.split(',') if p.strip()]
-        # Ищем точный ярус с конца (где обычно написано уточнение)
-        for sp in reversed(sub_parts):
-          st = self._extract_stages_from_text(sp)
-          if st:
-            return st
-        for sp in sub_parts:
-          ep = self._resolve_single_time_unit(sp)
-          if ep and ep != sp:
-            return ep
+        if ',' in text_part:
+            sub_parts = [p.strip() for p in text_part.split(',') if p.strip()]
+            for sp in reversed(sub_parts):
+                st = self._extract_stages_from_text(sp)
+                if st:
+                    return st
+            for sp in sub_parts:
+                ep = self._resolve_single_time_unit(sp)
+                if ep and ep != sp:
+                    return ep
 
-      # 2. Ищем ярусы в тексте
-      st_res = self._extract_stages_from_text(text_part)
-      if st_res:
-        return st_res
+        st_res = self._extract_stages_from_text(text_part)
+        if st_res:
+            return st_res
 
-      # 3. Ищем эпохи и периоды
-      sorted_epochs = sorted(list(self.epochs_dict), key=len, reverse=True)
-      for ep in sorted_epochs:
-        if re.search(r'\b' + re.escape(ep) + r'\b', text_part, re.IGNORECASE):
-          return ep
+        sorted_epochs = sorted(list(self.epochs_dict), key=len, reverse=True)
+        for ep in sorted_epochs:
+            if re.search(r'\b' + re.escape(ep) + r'\b', text_part, re.IGNORECASE):
+                return ep
 
-      return text_part.strip(' ,()~-–—')
+        return text_part.strip(' ,()~-–—')
 
-    def extract(self, infobox):
-      """Извлекает age_ma и stage из HTML инфобокса."""
-      if not infobox:
-        return MISSING_VAL, MISSING_VAL
+    def extract(self, wikitext):
+        """Извлекает age_ma и stage из викитекста поля fossil_range."""
+        if not wikitext:
+            return MISSING_VAL, MISSING_VAL
 
-      temp_div = infobox.find(
-          lambda tag: tag.name in ['div', 'th', 'td'] and 'Temporal range' in tag.get_text()
-      )
-      if not temp_div:
-        return MISSING_VAL, MISSING_VAL
+        raw_text = wikitext_to_text(wikitext)
+        if "Temporal range:" in raw_text:
+            raw_text = raw_text.split("Temporal range:")[-1].strip()
+        else:
+            raw_text = raw_text.replace("Temporal range", "").strip()
 
-      temp_copy = copy.copy(temp_div)
-      for noise in temp_copy.find_all(lambda t: t.get('id') == 'Timeline-row' or t.get('data-x-id') == 'Timeline-row'):
-        noise.decompose()
-      for noise in temp_copy.find_all('sup'):
-        noise.decompose()
+        clean_text_value = self._clean_typography(raw_text)
 
-      raw_text_full = temp_copy.get_text(separator=' ', strip=True)
-      
-      # [!] Забираем текст СТРОГО ПОСЛЕ фразы "Temporal range:" (отсекаем имя таксона Chunga)
-      if "Temporal range:" in raw_text_full:
-          raw_text = raw_text_full.split("Temporal range:")[-1].strip()
-      else:
-          raw_text = raw_text_full.replace("Temporal range", "").strip()
+        # [!] Всегда отсекаем сомнительные ярусы (possible)
+        if 'possible' in clean_text_value.lower():
+            clean_text_value = self._clean_typography(
+                re.split(r'possible', clean_text_value, flags=re.IGNORECASE)[0].strip(' ,()~-–—')
+            )
 
-      clean_text = self._clean_typography(raw_text)
+        # 1. Извлечение цифр (Ma) с ГРАНИЦЕЙ СЛОВА \bMa\b
+        age_val = MISSING_VAL
+        ma_match = re.search(
+            r'([~≈]?\s*\d+\.?\d*\s*\??)\s*(?:to|[–\-\—])?\s*([~≈]?\s*\d*\.?\d*\s*\??)\s*\bMa\b',
+            clean_text_value,
+            re.IGNORECASE,
+        )
+        if ma_match:
+            g1, g2 = ma_match.group(1).strip(), ma_match.group(2).strip()
+            g1 = re.sub(r'([~≈])\s+', r'\1', g1).replace('?', '').strip()
+            g2 = re.sub(r'([~≈])\s+', r'\1', g2).replace('?', '').strip()
+            age_val = f'{g1}–{g2}' if g2 else f'{g1}'
 
-      # [!] Всегда отсекаем сомнительные ярусы (possible)
-      if 'possible' in clean_text.lower():
-          clean_text = self._clean_typography(
-              re.split(r'possible', clean_text, flags=re.IGNORECASE)[0].strip(' ,()~-–—')
-          )
+        # 2. Вырезаем блок Ma ТОЛЬКО если это отдельное слово \bMa\b (защита слова Maastrichtian!)
+        text_no_digits = re.sub(
+            r'(?:[~≈]\s*)?[\d\.,]+\s*\??\s*(?:to|[–\-\—])?\s*[~≈]?\s*[\d\.,]*\s*\??\s*\bMa\b',
+            '',
+            clean_text_value,
+            flags=re.IGNORECASE,
+        )
+        text_no_digits = re.sub(
+            r'\b(?:circa|c\.|ca\.|approx\.?)\b',
+            '',
+            text_no_digits,
+            flags=re.IGNORECASE,
+        )
+        text_no_digits = re.sub(r'[~≈]', '', text_no_digits)
+        text_no_digits = self._expand_shorthand_ranges(
+            self._clean_typography(text_no_digits)
+        )
 
-      # 1. Извлечение цифр (Ma) с ГРАНИЦЕЙ СЛОВА \bMa\b
-      age_val = MISSING_VAL
-      ma_match = re.search(
-          r'([~≈]?\s*\d+\.?\d*\s*\??)\s*(?:to|[–\-\—])?\s*([~≈]?\s*\d*\.?\d*\s*\??)\s*\bMa\b',
-          clean_text,
-          re.IGNORECASE,
-      )
-      if ma_match:
-        g1, g2 = ma_match.group(1).strip(), ma_match.group(2).strip()
-        g1 = re.sub(r'([~≈])\s+', r'\1', g1).replace('?', '').strip()
-        g2 = re.sub(r'([~≈])\s+', r'\1', g2).replace('?', '').strip()
-        age_val = f'{g1}–{g2}' if g2 else f'{g1}'
+        # 3. Правило диапазона в скобках
+        paren_matches = re.findall(r'\((.*?)\)', text_no_digits)
+        for p_content in paren_matches:
+            stages_in_paren = self._extract_stages_from_text(p_content)
+            if stages_in_paren and '-' in stages_in_paren:
+                return age_val, stages_in_paren
 
-      # 2. Вырезаем блок Ma ТОЛЬКО если это отдельное слово \bMa\b (защита слова Maastrichtian!)
-      text_no_digits = re.sub(
-          r'(?:[~≈]\s*)?[\d\.,]+\s*\??\s*(?:to|[–\-\—])?\s*[~≈]?\s*[\d\.,]*\s*\??\s*\bMa\b',
-          '',
-          clean_text,
-          flags=re.IGNORECASE,
-      )
-      text_no_digits = re.sub(
-          r'\b(?:circa|c\.|ca\.|approx\.?)\b',
-          '',
-          text_no_digits,
-          flags=re.IGNORECASE,
-      )
-      text_no_digits = re.sub(r'[~≈]', '', text_no_digits)
-      text_no_digits = self._expand_shorthand_ranges(
-          self._clean_typography(text_no_digits)
-      )
+        # 4. Маскирование скобок
+        parens_tokens = {}
 
-      # 3. Правило диапазона в скобках
-      paren_matches = re.findall(r'\((.*?)\)', text_no_digits)
-      for p_content in paren_matches:
-        stages_in_paren = self._extract_stages_from_text(p_content)
-        if stages_in_paren and '-' in stages_in_paren:
-          return age_val, stages_in_paren
+        def mask_paren(match):
+            tok = f'__PAREN_TOKEN_{len(parens_tokens)}__'
+            parens_tokens[tok] = match.group(0)
+            return f' {tok} '
 
-      # 4. Маскирование скобок
-      parens_tokens = {}
+        masked_text = self._clean_typography(
+            re.sub(r'\(.*?\)', mask_paren, text_no_digits)
+        )
+        range_parts = [
+            p.strip()
+            for p in re.split(
+                r'\s+to\s+|\s*[–—]\s*|\s+-\s+', masked_text, flags=re.IGNORECASE
+            )
+            if p.strip()
+        ]
 
-      def mask_paren(match):
-        tok = f'__PAREN_TOKEN_{len(parens_tokens)}__'
-        parens_tokens[tok] = match.group(0)
-        return f' {tok} '
+        restored_parts = []
+        for p in range_parts:
+            for tok, original in parens_tokens.items():
+                p = p.replace(tok, original)
+            restored_parts.append(self._clean_typography(p))
 
-      masked_text = self._clean_typography(
-          re.sub(r'\(.*?\)', mask_paren, text_no_digits)
-      )
-      range_parts = [
-          p.strip()
-          for p in re.split(
-              r'\s+to\s+|\s*[–—]\s*|\s+-\s+', masked_text, flags=re.IGNORECASE
-          )
-          if p.strip()
-      ]
+        # 5. Резолвинг фрагментов
+        resolved_units = []
+        for part in restored_parts:
+            paren_match = re.search(r'\((.*?)\)', part)
+            if paren_match:
+                paren_text = paren_match.group(1).strip()
+                st_p = self._extract_stages_from_text(paren_text)
+                if st_p:
+                    resolved_units.append(st_p)
+                    continue
+                ep_p = self._resolve_single_time_unit(paren_text)
+                if (
+                    ep_p
+                    and ep_p != paren_text
+                    and (ep_p in self.epochs_dict or ep_p in self.stages_dict)
+                ):
+                    resolved_units.append(ep_p)
+                    continue
 
-      restored_parts = []
-      for p in range_parts:
-        for tok, original in parens_tokens.items():
-          p = p.replace(tok, original)
-        restored_parts.append(self._clean_typography(p))
+            unit = self._resolve_single_time_unit(part)
+            if unit:
+                resolved_units.append(unit)
 
-      # 5. Резолвинг фрагментов
-      resolved_units = []
-      for part in restored_parts:
-        paren_match = re.search(r'\((.*?)\)', part)
-        if paren_match:
-          paren_text = paren_match.group(1).strip()
-          st_p = self._extract_stages_from_text(paren_text)
-          if st_p:
-            resolved_units.append(st_p)
-            continue
-          ep_p = self._resolve_single_time_unit(paren_text)
-          if (
-              ep_p
-              and ep_p != paren_text
-              and (ep_p in self.epochs_dict or ep_p in self.stages_dict)
-          ):
-            resolved_units.append(ep_p)
-            continue
+        # 6. Финальная сборка
+        if len(resolved_units) >= 2 and resolved_units[0] != resolved_units[-1]:
+            final_stage = f'{resolved_units[0]}-{resolved_units[-1]}'
+        elif len(resolved_units) >= 1:
+            final_stage = resolved_units[0]
+        else:
+            final_stage = MISSING_VAL
 
-        unit = self._resolve_single_time_unit(part)
-        if unit:
-          resolved_units.append(unit)
-
-      # 6. Финальная сборка
-      if len(resolved_units) >= 2 and resolved_units[0] != resolved_units[-1]:
-        final_stage = f'{resolved_units[0]}-{resolved_units[-1]}'
-      elif len(resolved_units) >= 1:
-        final_stage = resolved_units[0]
-      else:
-        final_stage = MISSING_VAL
-
-      return age_val, final_stage
+        return age_val, final_stage
 
 
 # ========================================================================
-# [2] КЛАСС УПРАВЛЕНИЯ ТАКСОНОМИЕЙ (TAXONOMY ENGINE)
+# [2] УПРАВЛЕНИЕ ТАКСОНОМИЕЙ
 # ========================================================================
+
+def taxon_name_from_title(title):
+    name = title.split(TAXONOMY_PREFIX, 1)[-1] if TAXONOMY_PREFIX in title else title
+    name = name.replace("†", "")
+    name = re.sub(r"\s*\([^()]*\)", "", name)
+    return name.strip(" .")
+
 
 class TaxonomyEngine:
     """
-    Автономный движок филогенетической классификации:
-    - Хранит кэш деревьев таксономии (taxon_cache).
-    - Выполняет запросы к Template:Taxonomy с перебором суффиксов.
-    - Обрабатывает таксономический прыжок для 'incertae sedis'.
-    - Проверяет принадлежность родов к TAXONOMY_START_NODE (Фильтр Бизона).
-    - Экспортирует чистовую таблицу taxonomic_tree.csv.
+    Движок филогенетической классификации по Template:Taxonomy через MediaWiki API.
     """
     def __init__(self, start_node):
         self.start_node = start_node.lower().strip()
         self.taxon_cache = {}
-        self.lowest_units_seen = {}
         self.lock = threading.Lock()
+        self.fetch_lock = threading.Lock()
+        self.templates = {}
+        self.template_index = {}
+        self.genus_extinct = {}
+        self.missing_templates = set()
 
-    def fetch_lineage(self, genus_name, session):
-        """Запрашивает цепочку предков напрямую через Template:Taxonomy/{genus_name}."""
-        url = f"{internal_config.BASE_WIKI_URL}/wiki/Template:Taxonomy/{genus_name}"
-        for attempt in range(2):
-            try:
-                resp = session.get(url, timeout=WIKI_TIMEOUT, allow_redirects=True)
-                if resp.status_code == 429:
-                    time.sleep(5 * (attempt + 1))
+    def _missing_key(self, title):
+        title = (title or "").strip()
+        if title.startswith(TAXONOMY_PREFIX):
+            title = title[len(TAXONOMY_PREFIX):]
+        return title.lower()
+
+    def mark_missing(self, title):
+        if title:
+            self.missing_templates.add(self._missing_key(title))
+
+    def _register_template(self, title, content):
+        if not title or not content:
+            return
+        meta = parse_taxonomy_template(content)
+        title = title.strip()
+        if not meta:
+            self.mark_missing(title)
+            return
+        self.templates[title] = meta
+        suffix = title.split(TAXONOMY_PREFIX, 1)[-1] if TAXONOMY_PREFIX in title else title
+        self.template_index[suffix.lower()] = title
+
+    def _ensure_templates(self, titles, session):
+        missing = []
+        for title in titles or []:
+            title = (title or "").strip()
+            if not title.startswith(TAXONOMY_PREFIX):
+                continue
+            if self._missing_key(title) in self.missing_templates:
+                continue
+            if title not in self.templates and title not in missing:
+                missing.append(title)
+        for start in range(0, len(missing), 50):
+            batch = missing[start:start + 50]
+            contents = fetch_templates_wikitexts(session, batch, context="taxonomy")
+            if not contents:
+                for title in batch:
+                    self.mark_missing(title)
+            for title, content in contents.items():
+                self._register_template(title, content)
+
+    def _find_template_title(self, name):
+        name = (name or "").strip()
+        if not name:
+            return None
+        direct = name if name.startswith(TAXONOMY_PREFIX) else f"{TAXONOMY_PREFIX}{name}"
+        if direct in self.templates:
+            return direct
+        suffix = name[len(TAXONOMY_PREFIX):] if name.startswith(TAXONOMY_PREFIX) else name
+        return self.template_index.get(suffix.lower())
+
+    def _ensure_single_template(self, name, session):
+        title = self._find_template_title(name)
+        if title:
+            return title
+        name = (name or "").strip()
+        if not name:
+            return None
+        if self._missing_key(name) in self.missing_templates:
+            return None
+        full_title = name if name.startswith(TAXONOMY_PREFIX) else f"{TAXONOMY_PREFIX}{name}"
+        contents = fetch_templates_wikitexts(session, [full_title], context="taxonomy")
+        if not contents:
+            self.mark_missing(full_title)
+            return None
+        for fetched_title, content in contents.items():
+            self._register_template(fetched_title, content)
+        found = self._find_template_title(name)
+        if not found:
+            self.mark_missing(full_title)
+        return found
+
+    def _resolve_parent_title(self, parent, session):
+        parent = (parent or "").strip()
+        if not parent:
+            return None
+        name = parent[len(TAXONOMY_PREFIX):] if parent.startswith(TAXONOMY_PREFIX) else parent
+        if "/" in name:
+            title = self._find_template_title(name) or self._ensure_single_template(name, session)
+            meta = self.templates.get(title or "", {})
+            same_as = meta.get("same_as") or meta.get("same as")
+            if same_as:
+                return self._find_template_title(same_as.strip()) or self._ensure_single_template(same_as.strip(), session)
+            parent_name = str(meta.get("parent", "")).strip()
+            if parent_name:
+                return self._resolve_parent_title(parent_name, session)
+            canonical = name.split("/", 1)[0]
+            return self._find_template_title(canonical) or self._ensure_single_template(canonical, session)
+        return self._find_template_title(name) or self._ensure_single_template(name, session)
+
+    def fetch_lineage(self, genus_name, session, template_titles=None):
+        """Возвращает ветку предков от TAXONOMY_START_NODE до рода."""
+        with self.fetch_lock:
+            self._ensure_templates(template_titles, session)
+            genus_title = self._find_template_title(genus_name) or self._ensure_single_template(genus_name, session)
+            reference = genus_title or f"{TAXONOMY_PREFIX}{genus_name}"
+            if not genus_title:
+                return None, reference
+
+            chain_titles = []
+            visited = set()
+            current = genus_title
+            extinct = False
+            while current and current not in visited:
+                visited.add(current)
+                meta = self.templates.get(current)
+                if meta is None:
+                    contents = fetch_templates_wikitexts(session, [current], context="taxonomy")
+                    for title, content in contents.items():
+                        self._register_template(title, content)
+                    meta = self.templates.get(current)
+                    if meta is None:
+                        if not chain_titles:
+                            return None, reference
+                        break
+
+                same_as = meta.get("same_as") or meta.get("same as")
+                if same_as:
+                    next_title = self._find_template_title(same_as.strip()) or self._ensure_single_template(same_as.strip(), session)
+                    if not next_title:
+                        return None, reference
+                    current = next_title
                     continue
-                if resp.status_code != 200:
-                    return None, url
 
-                soup = BeautifulSoup(resp.text, 'html.parser')
-                rows = soup.find_all('tr', class_='taxonrow')
-                if not rows:
-                    taxo_table = soup.find('table', class_=re.compile(r'taxonomy|wikitable|infobox', re.I))
-                    if taxo_table:
-                        rows = taxo_table.find_all('tr')
+                if not chain_titles:
+                    extinct = str(meta.get("extinct", "")).strip().lower() in ("yes", "true", "1")
+                chain_titles.append(current)
 
-                if not rows:
-                    return None, url
+                parent = str(meta.get("parent", "")).strip()
+                if not parent:
+                    break
+                next_title = self._resolve_parent_title(parent, session)
+                if not next_title:
+                    break
+                current = next_title
 
-                lineage = []
-                recording = False
-                for row in rows:
-                    tds = row.find_all(['td', 'th'])
-                    if len(tds) < 2: continue
-                    taxon_type = tds[0].get_text(strip=True).lower()
-                    raw_name = tds[1].get_text(strip=True).replace('†', '').strip()
-                    clean_name = re.sub(r'\s*\(.*?\)', '', raw_name).strip(" .")
-                    if not clean_name: continue
+            if not chain_titles:
+                return None, reference
 
-                    if clean_name.lower() == self.start_node:
-                        recording = True
-                    if recording:
-                        if "genus" in taxon_type or clean_name.lower() == genus_name.lower():
-                            break
-                        # [!] Игнорируем incertae sedis — это не таксономический ранг
-                        if "incertae" in clean_name.lower():
-                            continue
-                        lineage.append(clean_name)
+            nodes = []
+            for title in reversed(chain_titles):
+                meta = self.templates.get(title, {})
+                nodes.append((taxon_name_from_title(title), str(meta.get("rank", "")).lower()))
 
-                if recording:
-                    return lineage, url
-                else:
-                    return [], url
-            except Exception:
-                if attempt == 1:
-                    return None, url
-                time.sleep(2)
+            start_index = next(
+                (idx for idx, (name, _) in enumerate(nodes) if name.lower() == self.start_node),
+                None,
+            )
+            self.genus_extinct[genus_name.lower()] = extinct
+            if start_index is None:
+                return [], reference
 
-        return None, url
+            lineage = []
+            for name, rank in nodes[start_index:]:
+                if "genus" in rank or name.lower() == genus_name.lower():
+                    break
+                if "incertae" in name.lower():
+                    continue
+                lineage.append(name)
+            return lineage, reference
 
-    def resolve(self, genus, clade, session, audit_buffer, reports):
+    def is_genus_extinct(self, genus_name):
+        return self.genus_extinct.get((genus_name or "").lower(), False)
+
+    def resolve(self, genus, clade, session, audit_buffer, reports, lineage=None, taxo_url=None):
         """Проверяет принадлежность рода к дереву предков и регистрирует ветку."""
+        if lineage is None:
+            lineage, taxo_url = self.fetch_lineage(genus, session)
+        if lineage is None:
+            logging.info(f"{genus}: ERROR (Could not fetch tree from {taxo_url})")
+            with data_lock:
+                reports['taxonomy_errors'].append(f"{genus}: could not fetch tree")
+            return clade
+
+        if clade == MISSING_VAL or not clade:
+            clade = lineage[-1] if lineage else MISSING_VAL
         if clade == MISSING_VAL:
             logging.error(f"{genus}: [TAXONOMY] REJECTED (No clade/family in infobox)")
-            with data_lock: reports['out_of_class'].append(f"{genus} (No classification data)")
+            with data_lock:
+                reports['out_of_class'].append(f"{genus} (No classification data)")
             return None
 
         is_incertae = "incertae" in clade.lower()
-        with self.lock:
-            cached = self.taxon_cache.get(clade) if not is_incertae else None
-
-        if cached:
-            return clade
-
-        lineage, taxo_url = self.fetch_lineage(genus, session)
-        if lineage is None:
-            logging.info(f"{genus}: ERROR (Could not fetch tree from {taxo_url})")
-            with data_lock: reports['taxonomy_errors'].append(f"{genus}: could not fetch tree")
-            return clade
 
         if len(lineage) == 0:
             start_cap = self.start_node.capitalize()
             logging.error(f"{genus}: ERROR (Taxonomy out of scope: {start_cap} not found)")
-            with data_lock: reports['out_of_class'].append(f"{genus} (Out of scope)")
+            with data_lock:
+                reports['out_of_class'].append(f"{genus} (Out of scope)")
             return None
 
-        # Прыжок через incertae sedis
         if is_incertae:
             for node in reversed(lineage):
                 if "incertae" not in node.lower():
@@ -417,25 +990,16 @@ class TaxonomyEngine:
 
         return clade
 
-    def is_in_scope(self, genus_name, session):
-        """Быстрый фильтр: принадлежит ли род к целевой группе."""
-        g_low = genus_name.lower()
-        with self.lock:
-            if g_low in self.taxon_cache:
-                return True
-
-        lineage, _ = self.fetch_lineage(genus_name, session)
-        return bool(lineage and len(lineage) > 0)
-
     def export_tree(self, filepath):
         """Сохраняет чистовое дерево классификации в CSV."""
         try:
             os.makedirs(os.path.dirname(filepath), exist_ok=True)
             with open(filepath, 'w', newline='', encoding='utf-8-sig') as f:
                 with self.lock:
-                    if not self.taxon_cache: return
+                    if not self.taxon_cache:
+                        return
                     max_depth = max(len(v['path']) for v in self.taxon_cache.values())
-                    headers = ["Lowest Unit", "Source Genus"] + [f"Level {i+1}" for i in range(max_depth)]
+                    headers = ["Lowest Unit", "Source Genus"] + [f"Level {i + 1}" for i in range(max_depth)]
                     writer = csv.writer(f, delimiter=';')
                     writer.writerow(headers)
                     for unit, data in sorted(self.taxon_cache.items()):
@@ -448,131 +1012,427 @@ class TaxonomyEngine:
 
 
 # ========================================================================
-# [4] ПОИСК СТРАНИЦ РОДОВ (PAGE FETCHER)
+# [3] MEDIAWIKI API
 # ========================================================================
 
-def fetch_page_by_url(taxon_name, page_url, session, reports):
-    """Скачивает страницу таксона (рода или вида) строго по готовому URL из target_pages.csv."""
-    global total_bytes_downloaded
-    retries = 0
+def title_from_url(page_url, fallback):
+    parsed = urlparse(page_url or "")
+    if "/wiki/" in parsed.path:
+        title = unquote(parsed.path.split("/wiki/", 1)[1])
+        return title.replace("_", " ").strip() or fallback
+    query = parse_qs(parsed.query)
+    if query.get("title"):
+        return query["title"][0]
+    return fallback
+
+
+def api_get(session, params, context=None):
+    global last_api_request, total_bytes_downloaded
+    request_params = dict(params)
+    request_params.setdefault("format", "json")
+    request_params.setdefault("formatversion", "2")
+    label = context or "API"
     last_reason = "unknown"
 
-    while retries < 3:
+    for attempt in range(1, MAX_API_ATTEMPTS + 1):
+        _check_wiki_available()
         try:
-            response = session.get(page_url, timeout=WIKI_TIMEOUT, allow_redirects=True)
+            with api_lock:
+                wait = MIN_API_INTERVAL - (time.monotonic() - last_api_request)
+                if wait > 0:
+                    time.sleep(wait)
+                last_api_request = time.monotonic()
+            response = session.get(API_URL, params=request_params, timeout=WIKI_TIMEOUT)
             with data_lock:
                 total_bytes_downloaded += len(response.content)
 
             if response.status_code == 429:
-                retries += 1
+                _mark_wiki_reachable()
                 wait = 15
                 retry_after = response.headers.get("Retry-After")
                 if retry_after and str(retry_after).strip().isdigit():
                     wait = max(5, min(int(retry_after), 60))
+                else:
+                    wait = min(60, 5 * attempt)
                 last_reason = "HTTP 429 (rate limited)"
-                logging.warning(f"{taxon_name}: HTTP 429 (attempt {retries}/3), waiting {wait}s")
+                logging.warning(f"{label}: HTTP 429 (attempt {attempt}/{MAX_API_ATTEMPTS}), waiting {wait}s")
                 time.sleep(wait)
                 continue
-
-            if response.status_code == 200:
-                soup = BeautifulSoup(response.text, 'html.parser')
-                infobox = soup.find('table', class_='infobox biota')
-                if infobox:
-                    return infobox, soup
-                else:
-                    logging.warning(f"{taxon_name}: ERROR (No infobox found at {page_url})")
-                    with data_lock:
-                        reports['no_infobox'].append(f"{taxon_name}: No infobox found")
-                    return None, None
-            else:
+            if response.status_code >= 500:
                 last_reason = f"HTTP {response.status_code}"
-                logging.warning(f"{taxon_name}: ERROR (HTTP {response.status_code} at {page_url})")
-                with data_lock:
-                    reports['fetch_errors'].append({"taxon": taxon_name, "url": page_url, "reason": last_reason})
-                return None, None
+                wait = min(30, 3 * attempt)
+                logging.warning(f"{label}: HTTP {response.status_code} (attempt {attempt}/{MAX_API_ATTEMPTS}), waiting {wait}s")
+                _mark_wiki_failure(label, last_reason)
+                if attempt < MAX_API_ATTEMPTS:
+                    time.sleep(wait)
+                continue
+            if response.status_code != 200:
+                last_reason = f"HTTP {response.status_code}"
+                logging.warning(f"{label}: HTTP {response.status_code}")
+                _mark_wiki_failure(label, last_reason)
+                return None, last_reason
+            try:
+                data = response.json()
+            except ValueError:
+                last_reason = "invalid JSON response"
+                logging.warning(f"{label}: invalid JSON response")
+                _mark_wiki_failure(label, last_reason)
+                return None, last_reason
+            _mark_wiki_reachable()
+            return data, None
+        except WikiUnavailableError:
+            raise
         except Exception as e:
-            retries += 1
             last_reason = f"{type(e).__name__}: {e}"
-            logging.warning(f"{taxon_name}: fetch error (attempt {retries}/3): {last_reason}")
-            time.sleep(2)
+            logging.warning(f"{label}: API error (attempt {attempt}/{MAX_API_ATTEMPTS}): {last_reason}")
+            _mark_wiki_failure(label, last_reason)
+            if attempt < MAX_API_ATTEMPTS:
+                time.sleep(min(15, 2 * attempt))
+    return None, last_reason
 
-    logging.warning(f"{taxon_name}: ERROR (fetch failed after 3 attempts: {last_reason})")
-    with data_lock:
-        reports['fetch_errors'].append({"taxon": taxon_name, "url": page_url, "reason": last_reason})
-    return None, None
+
+def fetch_templates_wikitexts(session, titles, context="taxonomy"):
+    result = {}
+    unique_titles = []
+    for title in titles:
+        if title and title not in unique_titles:
+            unique_titles.append(title)
+    for start in range(0, len(unique_titles), 50):
+        batch = unique_titles[start:start + 50]
+        data, error = api_get(session, {
+            "action": "query",
+            "prop": "revisions",
+            "rvprop": "content",
+            "rvslots": "main",
+            "titles": "|".join(batch),
+            "redirects": "1",
+        }, context=context)
+        if error or not data:
+            logging.warning(f"{context}: failed to fetch taxonomy templates: {error}")
+            continue
+        if "error" in data:
+            logging.warning(f"{context}: API error fetching taxonomy templates: {data['error'].get('info', data['error'])}")
+            continue
+        for page in data.get("query", {}).get("pages", []):
+            if page.get("missing"):
+                continue
+            revisions = page.get("revisions") or []
+            if not revisions:
+                continue
+            content = revisions[0].get("slots", {}).get("main", {}).get("content", "")
+            if content:
+                result[page.get("title", "")] = content
+    return result
+
+
+def fetch_page_by_url(taxon_name, page_url, session, reports):
+    """Скачивает викитекст страницы таксона и список её шаблонов через MediaWiki API."""
+    title = title_from_url(page_url, taxon_name)
+    cached = PAGE_CACHE.get(title)
+    if cached is not None:
+        return cached.get("wikitext"), cached.get("templates", [])
+    data, error = api_get(session, {
+        "action": "parse",
+        "page": title,
+        "prop": "wikitext|templates",
+        "redirects": "1",
+    }, context=taxon_name)
+    if error or not data:
+        logging.warning(f"{taxon_name}: ERROR ({error} at {page_url})")
+        with data_lock:
+            reports['fetch_errors'].append({"taxon": taxon_name, "url": page_url, "reason": error or "unknown"})
+        return None, None
+    if "error" in data:
+        api_error = data["error"]
+        reason = f"API error {api_error.get('code', 'unknown')}: {api_error.get('info', '')}".strip()
+        logging.warning(f"{taxon_name}: ERROR ({reason} at {page_url})")
+        with data_lock:
+            reports['fetch_errors'].append({"taxon": taxon_name, "url": page_url, "reason": reason})
+        return None, None
+    parsed = data.get("parse") or {}
+    wikitext = parsed.get("wikitext")
+    if not isinstance(wikitext, str):
+        logging.warning(f"{taxon_name}: ERROR (No infobox found at {page_url})")
+        with data_lock:
+            reports['no_infobox'].append(f"{taxon_name}: No infobox found")
+        return None, None
+    templates = [
+        item.get("title", "")
+        for item in parsed.get("templates", [])
+        if isinstance(item, dict) and item.get("title")
+    ]
+    return wikitext, templates
+
+
+def _resolve_query_title(title, normalized, redirects):
+    current = normalized.get(title, title)
+    seen = set()
+    while current in redirects and current not in seen:
+        seen.add(current)
+        current = redirects[current]
+    return current
+
+
+def _fetch_revision_batch(session, titles, context):
+    data, error = api_get(session, {
+        "action": "query",
+        "prop": "revisions",
+        "rvprop": "content",
+        "rvslots": "main",
+        "titles": "|".join(titles),
+        "redirects": "1",
+    }, context=context)
+    if error or not data:
+        logging.warning(f"{context}: failed to prefetch {len(titles)} page(s): {error or 'empty response'}")
+        return {title: {"error": error or "empty response"} for title in titles}
+    if "error" in data:
+        api_error = data["error"]
+        reason = f"API error {api_error.get('code', 'unknown')}: {api_error.get('info', '')}".strip()
+        logging.warning(f"{context}: failed to prefetch {len(titles)} page(s): {reason}")
+        return {title: {"error": reason} for title in titles}
+    query = data.get("query") or {}
+    pages_by_title = {}
+    for page in query.get("pages") or []:
+        if isinstance(page, dict) and page.get("title"):
+            pages_by_title[page["title"]] = page
+    normalized = {
+        item.get("from"): item.get("to")
+        for item in query.get("normalized") or []
+        if isinstance(item, dict) and item.get("from") and item.get("to")
+    }
+    redirects = {
+        item.get("from"): item.get("to")
+        for item in query.get("redirects") or []
+        if isinstance(item, dict) and item.get("from") and item.get("to")
+    }
+    result = {}
+    for title in titles:
+        resolved = _resolve_query_title(title, normalized, redirects)
+        page = pages_by_title.get(resolved)
+        if page is None:
+            result[title] = {"error": "page not found in API response", "missing": True}
+            continue
+        if page.get("missing") or page.get("invalid"):
+            reason = page.get("invalidreason") or "missing page"
+            result[title] = {"error": reason, "missing": True}
+            continue
+        revisions = page.get("revisions") or []
+        content = ((revisions[0].get("slots") or {}).get("main") or {}).get("content") if revisions else None
+        if not isinstance(content, str):
+            result[title] = {"error": "missing page content", "missing": True}
+            continue
+        result[title] = {"wikitext": content, "resolved_title": page.get("title") or resolved}
+    return result
+
+
+def _run_batch_jobs(jobs, worker, on_progress=None):
+    if not jobs:
+        return []
+    total = len(jobs)
+    if on_progress:
+        on_progress(0, total)
+    if PREFETCH_WORKERS <= 1 or total == 1:
+        results = []
+        for done, job in enumerate(jobs, 1):
+            results.append(worker(job))
+            if on_progress:
+                on_progress(done, total)
+        return results
+    results = [None] * total
+    completed = 0
+    with ThreadPoolExecutor(max_workers=min(PREFETCH_WORKERS, total)) as executor:
+        future_to_index = {executor.submit(worker, job): idx for idx, job in enumerate(jobs)}
+        try:
+            for future in as_completed(future_to_index):
+                results[future_to_index[future]] = future.result()
+                completed += 1
+                if on_progress:
+                    on_progress(completed, total)
+        except WikiUnavailableError:
+            for future in future_to_index:
+                future.cancel()
+            raise
+    return results
+
+
+def prefetch_pages(session, target_pages):
+    titles = []
+    seen = set()
+    for item in target_pages:
+        title = title_from_url(item.get("url"), item.get("name") or "")
+        if title and title not in seen:
+            seen.add(title)
+            titles.append(title)
+    batches = [titles[i:i + PAGE_BATCH_SIZE] for i in range(0, len(titles), PAGE_BATCH_SIZE)]
+    if not batches:
+        return 0, 0, []
+
+    def worker(job):
+        idx, batch = job
+        return batch, _fetch_revision_batch(session, batch, f"pages[{idx}/{len(batches)}]")
+
+    def progress(done, total_batches):
+        pages_done = min(done * PAGE_BATCH_SIZE, len(titles))
+        _console_progress(f"Preloading pages... [{pages_done}/{len(titles)}]")
+
+    results = _run_batch_jobs(list(enumerate(batches, 1)), worker, progress)
+    loaded = 0
+    failed = []
+    for batch, result in results:
+        for title in batch:
+            entry = result.get(title) or {}
+            wikitext = entry.get("wikitext")
+            if isinstance(wikitext, str):
+                PAGE_CACHE[title] = {"wikitext": wikitext, "templates": []}
+                loaded += 1
+            else:
+                failed.append(f"{title} ({entry.get('error') or 'no content'})")
+    return loaded, len(titles), failed
+
+
+def _taxonomy_title(name):
+    name = (name or "").strip()
+    if not name:
+        return None
+    return name if name.startswith(TAXONOMY_PREFIX) else TAXONOMY_PREFIX + name
+
+
+def _taxonomy_candidates(raw_name):
+    raw_name = (raw_name or "").strip()
+    if not raw_name:
+        return []
+    candidates = [_taxonomy_title(raw_name)]
+    bare = raw_name[len(TAXONOMY_PREFIX):] if raw_name.startswith(TAXONOMY_PREFIX) else raw_name
+    if "/" in bare:
+        candidates.append(_taxonomy_title(bare.split("/", 1)[0]))
+    return [title for title in candidates if title]
+
+
+def prefetch_taxonomy_templates(session, target_pages):
+    initial_titles = set()
+    for item in target_pages:
+        title = title_from_url(item.get("url"), item.get("name") or "")
+        entry = PAGE_CACHE.get(title) or {}
+        wikitext = entry.get("wikitext")
+        taxon_name = item.get("name") or title
+        true_genus = None
+        if isinstance(wikitext, str) and wikitext:
+            _, taxobox_wikitext = extract_taxobox(wikitext)
+            if taxobox_wikitext:
+                params = parse_taxobox_params(taxobox_wikitext)
+                _, true_genus, _ = classify_taxobox(params, taxon_name)
+        if not true_genus:
+            words = (taxon_name or "").strip().split()
+            true_genus = words[0] if words else None
+        taxonomy_title = _taxonomy_title(true_genus)
+        if taxonomy_title:
+            initial_titles.add(taxonomy_title)
+
+    pending = set(initial_titles)
+    fetched = set()
+    missing_titles = set()
+    contents = {}
+    round_no = 0
+    while pending:
+        to_fetch = sorted(pending - fetched)
+        if not to_fetch:
+            break
+        fetched.update(to_fetch)
+        round_no += 1
+        batches = [to_fetch[i:i + PAGE_BATCH_SIZE] for i in range(0, len(to_fetch), PAGE_BATCH_SIZE)]
+        base_requested = len(fetched) - len(to_fetch)
+        total_requested = len(fetched)
+
+        def worker(job):
+            idx, batch = job
+            return batch, _fetch_revision_batch(session, batch, f"taxonomy[{round_no}:{idx}/{len(batches)}]")
+
+        def progress(done, total_batches):
+            completed = min(base_requested + done * PAGE_BATCH_SIZE, total_requested)
+            _console_progress(
+                f"Preloading taxonomy... [{completed}/{total_requested} templates]"
+            )
+
+        results = _run_batch_jobs(list(enumerate(batches, 1)), worker, progress)
+        next_pending = set()
+        for batch, result in results:
+            for requested_title in batch:
+                entry = result.get(requested_title) or {}
+                wikitext = entry.get("wikitext")
+                if not isinstance(wikitext, str) or not wikitext:
+                    if entry.get("missing"):
+                        missing_titles.add(requested_title)
+                    continue
+                resolved_title = entry.get("resolved_title") or requested_title
+                contents[resolved_title] = wikitext
+                if requested_title != resolved_title:
+                    contents[requested_title] = wikitext
+                meta = parse_taxonomy_template(wikitext)
+                same_as = meta.get("same_as") or meta.get("same as")
+                keys = ("same_as", "same as") if same_as else ("parent",)
+                for key in keys:
+                    for candidate in _taxonomy_candidates(meta.get(key)):
+                        if any(ch in candidate for ch in "{}|"):
+                            continue
+                        if candidate not in fetched:
+                            next_pending.add(candidate)
+        pending = next_pending
+
+    for title in missing_titles:
+        taxonomy_engine.mark_missing(title)
+    for title, content in contents.items():
+        taxonomy_engine._register_template(title, content)
+    return len(contents), len(missing_titles), sorted(missing_titles)
 
 
 # ==============================================================================
-# [5] КЛАСС ИЗВЛЕЧЕНИЯ И АНАЛИЗА ВИДОВ (SPECIES DETAILS EXTRACTOR)
+# [4] ИЗВЛЕЧЕНИЕ ВИДОВ, АВТОРОВ И СТАТУСОВ
 # ==============================================================================
-
-def clean_text(raw_text):
-    """Очищает строку от пометок вымирания, кавычек и лишних скобок."""
-    if not raw_text:
-        return ""
-    text = re.sub(r'[†\?\"“”\(\)\[\]]', '', raw_text)
-    text = re.sub(r'\s+', ' ', text)
-    return text.strip(" ,.:;")
-
 
 class SpeciesDetailsExtractor:
-    """
-    Автономный движок извлечения видов, авторов, статусов и научных миграций.
-    """
+    """Движок извлечения видов, авторов, статусов и научных миграций."""
     def __init__(self, migrations_file_path=None):
         self.migrations_file = migrations_file_path or MIGRATIONS_FILE
         self.lock = threading.Lock()
 
-    def extract_author_and_year(self, metadata_element, current_genus=None, current_species=None):
-        r"""
-        Извлекает ПЕРВООПИСАТЕЛЯ (приоритет цитированию в скобках с годом).
+    def extract_author_and_year(self, metadata_text, current_genus=None, current_species=None):
+        """
+        Извлекает первоописателя (приоритет цитированию в скобках с годом).
         Год — 4 цифры (поддерживает суффиксы 1998a, 1998b).
         """
-        if not metadata_element:
+        if not metadata_text:
             return MISSING_VAL, MISSING_VAL
 
-        raw_text = metadata_element.get_text(" ", strip=True) if hasattr(metadata_element, 'get_text') else str(metadata_element)
-        
-        # 1. Удаляем сноски [1], [2], [MSW3] и пометки [originally ...]
-        text = re.sub(r'\[.*?\]', '', raw_text)
+        text = str(metadata_text)
+        text = re.sub(r'\[.*?\]', '', text)
         text = re.sub(r'\[\s*originally.*?\s*\]', '', text, flags=re.IGNORECASE)
         text = re.sub(r'\(?\s*nomen\s+(?:dubium|nudum|protectum|oblitum)\s*\)?', '', text, flags=re.IGNORECASE)
 
-        # 2. Ищем блоки в круглых скобках (...)
         paren_blocks = re.findall(r'\(([^()]*)\)', text)
-        # Выбираем скобку, в которой реально есть 4-значный год (например, (Parks, 1926) или (Galton, 1975))
         paren_with_year = [p for p in paren_blocks if re.search(r'\b\d{4}[a-z]?\b', p)]
 
         if paren_with_year:
-            # Берем первоописателя из скобок! Всё остальное (рекомбинатора) игнорируем
             target_text = paren_with_year[0]
         else:
-            # Если в скобках года не было (например, "(conserved name)"), вырезаем эти пустые скобки
             target_text = re.sub(r'\([^()]*\)', '', text)
 
-        # 3. Если есть emend (ревизия) — для первоописателя берем всё ДО emend
         if 'emend' in target_text.lower():
             target_text = re.split(r'\bemend\.?', target_text, flags=re.IGNORECASE)[0]
 
-        # 4. Ищем 4 цифры года (включая 1998a / 1998b)
         years = re.findall(r'\b(\d{4})[a-z]?\b', target_text)
         if not years:
             clean_auth = clean_text(target_text)
             return (clean_auth if len(clean_auth) > 1 else MISSING_VAL), MISSING_VAL
 
         year = years[0]
-        
-        # 5. Автор — всё, что написано строго ДО найденного года
         author_raw = re.split(r'\b' + re.escape(year) + r'[a-z]?\b', target_text, maxsplit=1)[0].strip(" ,;()—–-")
-        
+
         if current_genus:
             author_raw = re.sub(r'\b' + re.escape(current_genus) + r'\b', '', author_raw, flags=re.IGNORECASE)
         if current_species:
             author_raw = re.sub(r'\b' + re.escape(current_species) + r'\b', '', author_raw, flags=re.IGNORECASE)
 
         author_clean = re.sub(r'[†\?\"“”\[\]\(\)]', '', author_raw).strip(" ,:;—–-")
-        
-        # Нормализуем et al. (всегда с точкой)
         author_clean = re.sub(r'\bet\s+al\b\.?', 'et al.', author_clean, flags=re.IGNORECASE)
         if author_clean.lower().endswith("et al"):
             author_clean += "."
@@ -580,38 +1440,37 @@ class SpeciesDetailsExtractor:
         return (author_clean if len(author_clean) > 1 else MISSING_VAL), year
 
     def determine_status(self, raw_text):
-        """Определяет 4 канонических статуса: valid, provisional, dubious, nudum."""
+        """Определяет 5 канонических статусов: valid, provisional, synonym, dubious, nudum."""
         text_lower = raw_text.lower()
         if '"' in raw_text or '“' in raw_text or 'nudum' in text_lower:
             return 'nudum'
         if 'dubium' in text_lower or 'dubious' in text_lower:
             return 'dubious'
+        if re.search(r'\bsynonyms?\b', text_lower):
+            return 'synonym'
         if '?' in raw_text:
             return 'provisional'
         return 'valid'
 
-    def determine_extinction(self, raw_text, genus_is_extant):
+    def determine_extinction(self, raw_text, genus_is_extant, has_extinct_marker=False):
         """Определяет статус вымирания: 'extant' или 'extinct'."""
-        if '†' in raw_text:
+        if has_extinct_marker or '†' in raw_text:
             return 'extinct'
         return 'extant' if genus_is_extant else 'extinct'
 
-    def check_migrations(self, type_species_element, sc_genus):
+    def check_migrations(self, name_wikitext, authority_wikitext, sc_genus):
         """
-        Проверяет ТОЛЬКО блок Type species:
-        Сравнивает род из Type species с родом из строки 'Genus:' (Scientific classification).
-        Если не совпадают -> возвращает кандидата на миграцию типового вида.
-        Итоговое имя резолвится позже (finalize_migrations) по списку видов страницы.
+        Проверяет блок Type species:
+        если род базионима не совпадает с родом страницы, возвращает кандидата на миграцию.
         """
-        if not type_species_element or not sc_genus or sc_genus == MISSING_VAL:
+        if not name_wikitext or not sc_genus or sc_genus == MISSING_VAL:
             return None
 
-        # Ищем название типового вида в курсиве (например, "Elephas americanus" или "Cariama cristata")
-        name_tag = type_species_element.find(class_='binomial') or type_species_element.find(['i', 'em'])
-        if not name_tag:
+        name_tokens = extract_italic_names(name_wikitext)
+        if not name_tokens:
             return None
 
-        full_type_name = clean_text(name_tag.get_text(strip=True))
+        full_type_name = clean_text(name_tokens[0])
         tokens = [t.strip(" ,.;:()[]") for t in full_type_name.split()]
         tokens = [t for t in tokens if t]
         if len(tokens) < 2:
@@ -620,11 +1479,11 @@ class SpeciesDetailsExtractor:
         old_genus = tokens[0]
         old_species = next((t.lower() for t in tokens[1:] if t[0].islower()), tokens[-1].lower())
 
-        # [!] СРАВНЕНИЕ: род из Type species против рода из Scientific classification (Genus:)
         if old_genus.lower() == sc_genus.lower() or not old_genus[0].isupper():
             return None
 
-        author, year = self.extract_author_and_year(type_species_element, old_genus, old_species)
+        metadata_text = f"{wikitext_to_text(name_wikitext)} {wikitext_to_text(authority_wikitext or '')}"
+        author, year = self.extract_author_and_year(metadata_text, old_genus, old_species)
         return {
             "old_full": f"{old_genus} {old_species}",
             "old_species": old_species,
@@ -634,11 +1493,7 @@ class SpeciesDetailsExtractor:
         }
 
     def resolve_migration_species(self, candidate, audit_buffer):
-        """
-        Резолвит новый видовой эпитет по видам, распарсенным на этой странице.
-        Учитывает, что строка Type species сама попадает в список видов
-        со старым эпитетом, поэтому предпочитает комбинацию с другим окончанием.
-        """
+        """Резолвит новый видовой эпитет по видам, распарсенным на этой странице."""
         old_species = candidate["old_species"]
         new_genus_low = candidate["new_genus"].strip().lower()
         old_author = str(candidate.get("author") or MISSING_VAL).strip()
@@ -665,7 +1520,6 @@ class SpeciesDetailsExtractor:
             meta_matches = []
 
         pool = meta_matches or base_matches
-        # Предпочитаем реальную новую комбинацию (эпитет отличается от старого)
         for entry in pool:
             species = str(entry.get("species", "")).lower()
             if species != old_species:
@@ -700,12 +1554,7 @@ class SpeciesDetailsExtractor:
 
     def finalize_migrations(self, pending, true_genus, clade, age, stage,
                             seen_species, all_results, audit_buffer, reports):
-        """
-        Резолвит миграции типовых видов страницы.
-        Базионим не добавляется как есть; но если корректной комбинации
-        (page genus + новый эпитет) нет в списке видов, она добавляется,
-        чтобы монотипные роды не терялись.
-        """
+        """Резолвит миграции типовых видов страницы."""
         for entry in pending:
             candidate = entry["candidate"]
             new_species = str(self.resolve_migration_species(candidate, audit_buffer)).lower()
@@ -750,39 +1599,24 @@ class SpeciesDetailsExtractor:
                 'year': info['year']
             })
 
-    def extract_species_from_item(self, element, true_genus, header_says_type, genus_is_extant):
-        """Извлекает данные одного вида из элемента (li, p, div)."""
-        temp_elem = copy.copy(element)
-        extinct_status = self.determine_extinction(element.get_text(), genus_is_extant)
+    def extract_species_from_item(self, name_wikitext, true_genus, header_says_type,
+                                  genus_is_extant, authority_wikitext=None,
+                                  has_extinct_marker=False):
+        """Извлекает данные одного вида из викитекста."""
+        name_plain = wikitext_to_text(name_wikitext)
+        authority_plain = wikitext_to_text(authority_wikitext) if authority_wikitext is not None else ""
+        raw_text_full = " ".join(part for part in (name_plain, authority_plain) if part)
 
-        for tag in temp_elem.find_all(['abbr', 'sup', 'style']):
-            tag.decompose()
-
-        raw_text_full = temp_elem.get_text(separator=" ", strip=True)
+        extinct_status = self.determine_extinction(raw_text_full, genus_is_extant, has_extinct_marker)
         species_part = MISSING_VAL
         found_type_marker = ("type" in raw_text_full.lower())
 
-        # Ищем курсивное название вида
-        scientific_tokens = []
-        nodes_to_delete = []
-
-        for it in temp_elem.find_all(['i', 'em']):
-            if it.find_parent('small'):
-                continue
-            span_parent = it.find_parent('span')
-            if span_parent and 'font-size' in str(span_parent.get('style', '')).lower():
-                continue
-
-            it_txt = it.get_text(separator=" ", strip=True).replace('†', '').replace('?', '').strip()
-            if any(c.isalpha() for c in it_txt):
-                scientific_tokens.append(it_txt)
-                nodes_to_delete.append(it)
-
+        scientific_tokens = extract_italic_names(name_wikitext) or extract_plain_species_name(name_wikitext)
         if scientific_tokens:
             full_name = " ".join(scientific_tokens)
             full_name = re.sub(r'\bet\s+al\.?\b', '', full_name, flags=re.IGNORECASE).strip()
             parts = [w.strip(' ".,?') for w in full_name.split() if w.strip(' ".,?') and not w.startswith('(')]
-            
+
             if len(parts) >= 2:
                 if parts[1][0].islower():
                     species_part = parts[1].lower()
@@ -794,11 +1628,6 @@ class SpeciesDetailsExtractor:
                 elif parts[0].lower() != true_genus.lower():
                     species_part = parts[0].lower()
 
-            if species_part != MISSING_VAL:
-                for node in nodes_to_delete:
-                    node.decompose()
-
-        # Поиск по кавычкам (nomen nudum)
         if species_part == MISSING_VAL:
             quoted = re.findall(r'["“](.*?)["”]', raw_text_full)
             if quoted:
@@ -813,13 +1642,16 @@ class SpeciesDetailsExtractor:
         if species_part.lower() in ["text", "see", "al", "none", MISSING_VAL]:
             return None
 
-        # Автор и год — строго из мелкого шрифта
-        meta_container = temp_elem.find(['small', 'div', 'span'])
-        if meta_container:
-            author, year = self.extract_author_and_year(meta_container, true_genus, species_part)
+        if authority_wikitext is not None:
+            meta_text = wikitext_to_text(authority_wikitext)
         else:
-            author, year = self.extract_author_and_year(temp_elem, true_genus, species_part)
+            small_text = extract_small_wikitext(name_wikitext)
+            if small_text is not None:
+                meta_text = wikitext_to_text(small_text)
+            else:
+                meta_text = wikitext_to_text(remove_emphasis_wikitext(name_wikitext))
 
+        author, year = self.extract_author_and_year(meta_text, true_genus, species_part)
         final_status = self.determine_status(raw_text_full)
 
         return {
@@ -828,114 +1660,78 @@ class SpeciesDetailsExtractor:
             "author": author,
             "year": year,
             "status": final_status,
-            "is_type": header_says_type or found_type_marker,
+            "is_type": bool(header_says_type) or found_type_marker,
             "is_extant": extinct_status
         }
 
-    def parse_main_section(self, infobox, true_genus, genus_is_extant, clade, age, stage, seen_species, all_results, reports, audit_buffer):
-        """Парсит виды на странице РОДА."""
-        rows = infobox.find_all('tr')
-        handled_tds = set()
-        passed_classification = False
+    def parse_main_section(self, params, true_genus, genus_is_extant, clade, age, stage,
+                           seen_species, all_results, reports, audit_buffer):
+        """Парсит виды на странице рода из параметров таксобокса."""
         pending_migrations = []
+        items = []
 
-        for tr in rows:
-            th = tr.find('th')
-            th_text = th.get_text(" ", strip=True).lower() if th else ""
+        type_species = params.get("type_species", "").strip()
+        if type_species:
+            type_authority = params.get("type_species_authority", "").strip()
+            items.append({
+                "name": type_species,
+                "authority": type_authority or None,
+                "type": True,
+                "has_extinct": has_extinct_template(f"{type_species} {type_authority}"),
+            })
 
-            if "synonym" in th_text:
-                break
+        subdivision = params.get("subdivision", "")
+        for line in split_subdivision_items(subdivision):
+            items.append({
+                "name": line,
+                "authority": None,
+                "type": False,
+                "has_extinct": has_extinct_template(line),
+            })
 
-            if "scientific classification" in th_text or "genus:" in th_text:
-                passed_classification = True
-                continue
+        for item in items:
+            header_says_type = item["type"]
 
-            tds = tr.find_all(['td', 'th'])
-            if len(tds) >= 2 and ":" in tds[0].get_text():
-                passed_classification = True
-                continue
-
-            if not passed_classification:
-                continue
-
-            td = tr.find('td')
-            if not td and th and th.get('colspan') == '2':
-                next_tr = tr.find_next_sibling('tr')
-                if next_tr:
-                    td = next_tr.find('td')
-
-            if not td or id(td) in handled_tds:
-                handled_tds.add(id(td))
-                continue
-
-            header_says_type = bool(th and any(w in th_text for w in ["type", "binomial"]))
-
-            # Собираем элементы вида
-            items = td.find_all('li')
-            if not items:
-                # Считаем, сколько видовых названий в курсиве лежит в этой ячейке
-                primary_italics = [it for it in td.find_all(['i', 'em']) if not it.find_parent('small') and not (it.find_parent('div') and 'font-size' in str(it.find_parent('div').get('style', '')).lower())]
-                
-                # Если в ячейке НЕСКОЛЬКО видов через <br> (как у Chunga или Shastasaurus) — нарезаем по <br>
-                if len(primary_italics) > 1:
-                    items = []
-                    current_chunk = BeautifulSoup('<div></div>', 'html.parser').div
-                    content_source = td.find('p') or td
-                    for child in content_source.children:
-                        if getattr(child, 'name', None) == 'br':
-                            if list(current_chunk.stripped_strings):
-                                items.append(current_chunk)
-                                current_chunk = BeautifulSoup('<div></div>', 'html.parser').div
-                        else:
-                            current_chunk.append(copy.copy(child))
-                    if list(current_chunk.stripped_strings):
-                        items.append(current_chunk)
-                else:
-                    # Если вид всего один (как в Type species у Strigogyps dubius) — берем ВСЮ ячейку целиком!
-                    items = [td]
-
-            for item in items:
-                # Строка Type species может содержать базионим — старую комбинацию
-                # в другом роде. Не добавляем его как есть: после разбора списка
-                # видов резолвим корректную комбинацию (finalize_migrations).
-                if header_says_type:
-                    candidate = self.check_migrations(item, true_genus)
-                    if candidate:
-                        basionym_info = self.extract_species_from_item(
-                            item, true_genus, header_says_type, genus_is_extant
-                        )
-                        pending_migrations.append({"candidate": candidate, "info": basionym_info})
-                        logging.info(
-                            f"{true_genus}: [MIGRATION] type-species basionym "
-                            f"'{candidate['old_full']}' deferred to resolved combination"
-                        )
-                        continue
-
-                info = self.extract_species_from_item(item, true_genus, header_says_type, genus_is_extant)
-                if not info:
+            if header_says_type:
+                candidate = self.check_migrations(item["name"], item["authority"], true_genus)
+                if candidate:
+                    basionym_info = self.extract_species_from_item(
+                        item["name"], true_genus, header_says_type, genus_is_extant,
+                        authority_wikitext=item["authority"],
+                        has_extinct_marker=item.get("has_extinct", False)
+                    )
+                    pending_migrations.append({"candidate": candidate, "info": basionym_info})
+                    logging.info(
+                        f"{true_genus}: [MIGRATION] type-species basionym "
+                        f"'{candidate['old_full']}' deferred to resolved combination"
+                    )
                     continue
 
-                s_low = info['species'].lower()
-                if s_low in seen_species:
-                    continue
-                seen_species.add(s_low)
+            info = self.extract_species_from_item(
+                item["name"], true_genus, header_says_type, genus_is_extant,
+                authority_wikitext=item["authority"],
+                has_extinct_marker=item.get("has_extinct", False)
+            )
+            if not info:
+                continue
 
-                self.add_species_to_results(all_results, info, clade, age, stage, true_genus)
+            s_low = info['species'].lower()
+            if s_low in seen_species:
+                continue
+            seen_species.add(s_low)
 
-                audit_buffer.append({
-                    'type': 'MAIN',
-                    'genus': info['genus'],
-                    'species': info['species'],
-                    'status': info['status'],
-                    'is_type': info['is_type'],
-                    'is_extant': info['is_extant'],
-                    'author': info['author'],
-                    'year': info['year']
-                })
+            self.add_species_to_results(all_results, info, clade, age, stage, true_genus)
+            audit_buffer.append({
+                'type': 'MAIN',
+                'genus': info['genus'],
+                'species': info['species'],
+                'status': info['status'],
+                'is_type': info['is_type'],
+                'is_extant': info['is_extant'],
+                'author': info['author'],
+                'year': info['year']
+            })
 
-            handled_tds.add(id(td))
-
-        # Резолвим миграции типовых видов после сбора всех видов страницы
         if pending_migrations:
             self.finalize_migrations(
                 pending_migrations, true_genus, clade, age, stage,
@@ -946,30 +1742,66 @@ class SpeciesDetailsExtractor:
         """Добавляет или обновляет вид."""
         if not info or not info.get('genus') or not info.get('species'):
             return "error"
-        
+
         info['clade'] = clade
         info['age'] = age
         info['stage'] = stage
         info['source_genus'] = source_genus
-        
-        existing = next((res for res in all_results if res['genus'].lower() == info['genus'].lower() and res['species'].lower() == info['species'].lower()), None)
-        
+
+        existing = next(
+            (res for res in all_results
+             if res['genus'].lower() == info['genus'].lower()
+             and res['species'].lower() == info['species'].lower()),
+            None
+        )
+
         if not existing:
             all_results.append(info)
             return "added"
-        
-        # Обновление полей страницы вида
-        if info.get('age') != MISSING_VAL: existing['age'] = info['age']
-        if info.get('stage') != MISSING_VAL: existing['stage'] = info['stage']
-        if info.get('author') != MISSING_VAL: existing['author'] = info['author']
-        if info.get('year') != MISSING_VAL: existing['year'] = info['year']
-        if info.get('is_type'): existing['is_type'] = True
+
+        if info.get('age') != MISSING_VAL:
+            existing['age'] = info['age']
+        if info.get('stage') != MISSING_VAL:
+            existing['stage'] = info['stage']
+        if info.get('author') != MISSING_VAL:
+            existing['author'] = info['author']
+        if info.get('year') != MISSING_VAL:
+            existing['year'] = info['year']
+        if info.get('is_type'):
+            existing['is_type'] = True
 
         return "upgraded"
 
 
 # ========================================================================
-# [3] ИНИЦИАЛИЗАЦИЯ ДВИЖКОВ
+# [5] КЛАССИФИКАЦИЯ ТАКСОБОКСА
+# ========================================================================
+
+def classify_taxobox(params, taxon_name):
+    taxon = clean_param(params.get("taxon", ""))
+    genus_param = clean_param(params.get("genus", ""))
+    species_param = clean_param(params.get("species", ""))
+    is_species = bool(species_param) or bool(re.match(r"^\S+\s+[a-z][a-z-]+$", taxon))
+    if is_species:
+        if genus_param:
+            genus = genus_param
+        elif taxon:
+            genus = taxon.split()[0]
+        else:
+            genus = taxon_name.split()[0]
+        if species_param:
+            species = species_param.split()[0].lower()
+        elif taxon and len(taxon.split()) >= 2:
+            species = taxon.split()[1].lower()
+        else:
+            species = ""
+        return "SPECIES", genus, species
+    genus = genus_param or (taxon.split()[0] if taxon else taxon_name.split()[0])
+    return "GENUS", genus, ""
+
+
+# ========================================================================
+# [6] ИНИЦИАЛИЗАЦИЯ ДВИЖКОВ
 # ========================================================================
 
 geo_extractor = TemporalRangeExtractor(GEO_REF_CSV)
@@ -978,33 +1810,37 @@ species_extractor = SpeciesDetailsExtractor(migrations_file_path=MIGRATIONS_FILE
 
 
 # ========================================================================
-# [6] ВЫВОД ЛОГОВ И ДИРИЖЕР ТАКСОНА (ORCHESTRATOR)
+# [7] ЛОГИ И ДИРИЖЕР ТАКСОНА
 # ========================================================================
 
 def flush_genus_logs(display_taxon, rank_type, page_url, data_str, audit_buffer, reports):
     formatted = []
-    
-    # 1. Первая строка: Ранг страницы и URL
     formatted.append(f"{rank_type}: {display_taxon} ({page_url})")
-    
-    # 2. Вторая строка: Объединенный блок [DATA]
     if data_str:
         formatted.append(f"{display_taxon}: [DATA] {data_str}")
 
-    # 3. Строки видов [MAIN]
     main_count = 0
     for entry in audit_buffer:
         if isinstance(entry, dict) and entry.get('type') == 'MAIN':
             main_count += 1
-            def f(v): return MISSING_VAL if (v is None or v == "" or str(v).lower() == "unknown") else str(v)
-            line = f"{display_taxon}: [MAIN] {f(entry['genus'])} | {f(entry['species'])} | {f(entry['status'])} | {f(entry['is_type'])} | {f(entry['is_extant'])} | {f(entry['author'])} | {f(entry['year'])}"
+
+            def f(v):
+                return MISSING_VAL if (v is None or v == "" or str(v).lower() == "unknown") else str(v)
+
+            line = (
+                f"{display_taxon}: [MAIN] {f(entry['genus'])} | {f(entry['species'])} | "
+                f"{f(entry['status'])} | {f(entry['is_type'])} | {f(entry['is_extant'])} | "
+                f"{f(entry['author'])} | {f(entry['year'])}"
+            )
             formatted.append(line)
 
     if BUFFER_LOGS:
         with log_lock:
-            for line in formatted: logging.info(line)
+            for line in formatted:
+                logging.info(line)
     else:
-        for line in formatted: logging.info(line)
+        for line in formatted:
+            logging.info(line)
 
     if main_count == 0:
         logging.error(f"{display_taxon}: ERROR (Found 0 species)")
@@ -1016,171 +1852,123 @@ def process_single_taxon(taxon_name, page_url, initial_status, session, all_resu
     """Дирижер обработки страницы таксона."""
     audit_buffer = []
 
-    # 1. Nomen nudum
     if "nudum" in str(initial_status).lower():
         logging.info(f"{taxon_name}: STUB CREATED (nomen nudum - skipping Wikipedia)")
-        stub = {"genus": taxon_name, "species": MISSING_VAL, "author": MISSING_VAL, "year": MISSING_VAL, "status": "nudum", "is_extant": "extinct"}
+        stub = {
+            "genus": taxon_name,
+            "species": MISSING_VAL,
+            "author": MISSING_VAL,
+            "year": MISSING_VAL,
+            "status": "nudum",
+            "is_extant": "extinct"
+        }
         species_extractor.add_species_to_results(all_results, stub, MISSING_VAL, MISSING_VAL, MISSING_VAL, taxon_name)
         return
 
-    # 2. Скачивание страницы по точному URL
-    infobox, _ = fetch_page_by_url(taxon_name, page_url, session, reports)
-    if not infobox:
+    wikitext, templates = fetch_page_by_url(taxon_name, page_url, session, reports)
+    if wikitext is None:
         return
 
-    # 3. ОПРЕДЕЛЯЕМ РАНГ СТРАНИЦЫ ПО КЛАССИФИКАЦИИ
-    rank_type = "GENUS"
-    true_genus = taxon_name.split()[0]  # По умолчанию берем первое слово taxon_name (Cariama, Chunga и т.д.)
-    clade = MISSING_VAL
-    genus_is_extant = True
+    taxobox_name, taxobox_wikitext = extract_taxobox(wikitext)
+    if not taxobox_wikitext:
+        logging.warning(f"{taxon_name}: ERROR (No infobox found at {page_url})")
+        with data_lock:
+            reports['no_infobox'].append(f"{taxon_name}: No infobox found")
+        return
 
-    rows = infobox.find_all('tr')
-    for i, r in enumerate(rows):
-        tds = r.find_all(['td', 'th'])
-        if len(tds) >= 2:
-            label = tds[0].get_text(" ", strip=True).lower().rstrip(':')
-            val_td = tds[1]
+    params = parse_taxobox_params(taxobox_wikitext)
+    rank_type, true_genus, sp_epithet = classify_taxobox(params, taxon_name)
+    taxonomy_genus = true_genus
+    display_genus = taxon_name_from_title(true_genus)
 
-            if label == "species":
-                rank_type = "SPECIES"
+    lineage, taxo_ref = taxonomy_engine.fetch_lineage(taxonomy_genus, session, templates)
+    extinct = taxonomy_engine.is_genus_extinct(taxonomy_genus)
 
-            elif label == "genus":
-                # Имя рода строго из тега <i> (НЕ из всего tds[1], чтобы не прилипал автор!)
-                i_tag = val_td.find(['i', 'em'])
-                if i_tag:
-                    true_genus = clean_text(i_tag.get_text(strip=True))
+    if lineage is None:
+        logging.info(f"{display_genus}: ERROR (Could not fetch tree from {taxo_ref})")
+        with data_lock:
+            reports['taxonomy_errors'].append(f"{display_genus}: could not fetch tree")
+        clade = MISSING_VAL
+        taxo_note = "taxonomy fetch error"
+    elif len(lineage) == 0:
+        start_cap = taxonomy_engine.start_node.capitalize()
+        logging.error(f"{display_genus}: ERROR (Taxonomy out of scope: {start_cap} not found)")
+        with data_lock:
+            reports['out_of_class'].append(f"{display_genus} (Out of scope)")
+        return
+    else:
+        clade = lineage[-1]
+        taxo_note = f"new branch found '{clade}'"
+        with taxonomy_engine.lock:
+            if clade in taxonomy_engine.taxon_cache:
+                taxo_note = f"data reused from '{taxonomy_engine.taxon_cache[clade]['source']}'"
+        clade = taxonomy_engine.resolve(
+            display_genus, clade, session, audit_buffer, reports,
+            lineage=lineage, taxo_url=taxo_ref
+        )
+        if not clade:
+            return
 
-                if '†' in val_td.get_text():
-                    genus_is_extant = False
+    genus_is_extant = not extinct
 
-                # Ищем настоящую кладу над строкой Genus, перешагивая через incertae sedis
-                for prev_idx in range(i - 1, -1, -1):
-                    prev_tds = rows[prev_idx].find_all(['td', 'th'])
-                    if len(prev_tds) >= 2:
-                        c_prev = copy.copy(prev_tds[1])
-                        for sm in c_prev.find_all(['small', 'div', 'span', 'sup']): sm.decompose()
-                        raw_clade_text = clean_text(c_prev.get_text(strip=True))
-                        if not raw_clade_text or "incertae" in raw_clade_text.lower():
-                            continue
-                        clade_cand = raw_clade_text.split()[0]
-                        if clade_cand:
-                            clade = clade_cand
-                            break
-
-    # 4. Извлечение геологии через класс TemporalRangeExtractor
-    age, stage = geo_extractor.extract(infobox)
+    age, stage = geo_extractor.extract(params.get("fossil_range", ""))
     age_disp = f"{age} Ma" if age != MISSING_VAL else MISSING_VAL
-
-    # 5. Проверка таксономии через класс TaxonomyEngine
-    taxo_note = f"new branch found '{clade}'"
-    with taxonomy_engine.lock:
-        if clade in taxonomy_engine.taxon_cache:
-            taxo_note = f"data reused from '{taxonomy_engine.taxon_cache[clade]['source']}'"
-
-    clade = taxonomy_engine.resolve(taxon_name, clade, session, audit_buffer, reports)
-    if not clade: return
-
     data_str = f"{clade} | {age_disp} | {stage} ({taxo_note})"
 
     seen_species = set()
 
-    # 6. ПАРСИНГ ВИДОВ В ЗАВИСИМОСТИ ОТ РАНГА СТРАНИЦЫ
     if rank_type == "SPECIES":
-        # СТРАНИЦА ВИДА: вид и автор лежат СТРОГО в ячейке под заголовком Binomial name!
-        sp_genus = true_genus
-        sp_epithet = MISSING_VAL
-        sp_author = MISSING_VAL
-        sp_year = MISSING_VAL
-        sp_status = "valid"
+        sp_genus = display_genus
+        sp_epithet = sp_epithet or MISSING_VAL
+        explicit_authority = params.get("authority", "").strip()
+        authority_wikitext = explicit_authority
+        if not authority_wikitext:
+            authority_wikitext = extract_synonym_authority(params.get("synonyms", ""), sp_epithet)
+        authority_plain = wikitext_to_text(authority_wikitext)
+        sp_author, sp_year = species_extractor.extract_author_and_year(authority_plain, sp_genus, sp_epithet)
+        sp_status = species_extractor.determine_status(f"{sp_genus} {sp_epithet} {authority_plain}")
+        if sp_status == "valid" and not explicit_authority:
+            sp_status = determine_article_status(wikitext) or sp_status
         is_type = True
-        extinct_status = "extant" if genus_is_extant else "extinct"
+        extinct_status = species_extractor.determine_extinction(
+            taxobox_wikitext, genus_is_extant, has_extinct_template(taxobox_wikitext)
+        )
 
-        # 1. Ищем строку с заголовком Binomial name или Trinomial name
-        binomial_td = None
-        for r in rows:
-            th = r.find('th')
-            if th:
-                th_t = th.get_text(" ", strip=True).lower()
-                if "binomial" in th_t or "trinomial" in th_t:
-                    # Ячейка данных находится либо в этой же строке, либо в следующей
-                    binomial_td = r.find('td') or (r.find_next_sibling('tr').find('td') if r.find_next_sibling('tr') else None)
-                    break
-
-        # Если явного заголовка Binomial name не было — берем ячейку со span.binomial
-        if not binomial_td:
-            for r in rows:
-                b_span = r.find(class_='binomial')
-                if b_span:
-                    binomial_td = r.find('td')
-                    break
-
-        if binomial_td:
-            if '†' in binomial_td.get_text():
-                extinct_status = "extinct"
-
-            # 2. Название вида: строго из span.binomial или тега <i>
-            name_tag = binomial_td.find(class_='binomial') or binomial_td.find(['i', 'em'])
-            if name_tag:
-                full_name_clean = clean_text(name_tag.get_text(" ", strip=True))
-                words = full_name_clean.split()
-                if len(words) >= 2:
-                    sp_genus = words[0]
-                    sp_epithet = words[1].lower()
-                elif len(words) == 1:
-                    sp_epithet = words[0].lower()
-
-            # 3. Автор и Год: ищем тег мелкого шрифта (<small> или style="font-size: ...")
-            meta_tag = binomial_td.find(
-                lambda t: t.name == 'small' or (t.name in ['div', 'span'] and 'font-size' in str(t.get('style', '')).lower())
-            )
-            if not meta_tag:
-                meta_tag = copy.copy(binomial_td)
-                for b in meta_tag.find_all(class_='binomial'):
-                    b.decompose()
-                for it in meta_tag.find_all(['i', 'em']):
-                    it.decompose()
-
-            sp_author, sp_year = species_extractor.extract_author_and_year(meta_tag, sp_genus, sp_epithet)
-
-            sp_status = species_extractor.determine_status(binomial_td.get_text())
-
-            info = {
-                "genus": sp_genus,
-                "species": sp_epithet,
-                "author": sp_author,
-                "year": sp_year,
-                "status": sp_status,
-                "is_type": is_type,
-                "is_extant": extinct_status
-            }
-            species_extractor.add_species_to_results(all_results, info, clade, age, stage, taxon_name)
-            audit_buffer.append({
-                'type': 'MAIN',
-                'genus': sp_genus,
-                'species': sp_epithet,
-                'status': sp_status,
-                'is_type': is_type,
-                'is_extant': extinct_status,
-                'author': sp_author,
-                'year': sp_year
-            })
-
+        info = {
+            "genus": sp_genus,
+            "species": sp_epithet,
+            "author": sp_author,
+            "year": sp_year,
+            "status": sp_status,
+            "is_type": is_type,
+            "is_extant": extinct_status
+        }
+        species_extractor.add_species_to_results(all_results, info, clade, age, stage, taxon_name)
+        audit_buffer.append({
+            'type': 'MAIN',
+            'genus': sp_genus,
+            'species': sp_epithet,
+            'status': sp_status,
+            'is_type': is_type,
+            'is_extant': extinct_status,
+            'author': sp_author,
+            'year': sp_year
+        })
     else:
-        # СТРАНИЦА РОДА: парсим виды из инфобокса через класс
         species_extractor.parse_main_section(
-            infobox, true_genus, genus_is_extant, clade, age, stage,
+            params, display_genus, genus_is_extant, clade, age, stage,
             seen_species, all_results, reports, audit_buffer
         )
 
-    # 7. Финальный вывод лога страницы
     flush_genus_logs(taxon_name, rank_type, page_url, data_str, audit_buffer, reports)
 
+
 # ========================================================================
-# [7] ГЛАВНЫЙ РАННЕР И ЭКСПОРТ (ENTRY POINT)
+# [8] ГЛАВНЫЙ РАННЕР И ЭКСПОРТ
 # ========================================================================
 
 def load_target_pages():
-    """Загружает список целевых страниц (родов и видов) из target_pages.csv."""
+    """Загружает список целевых страниц из sources/wiki_target_pages.csv."""
     if not os.path.exists(INPUT_CSV):
         logging.error(f"Target pages file not found: {INPUT_CSV}")
         return [], INPUT_CSV
@@ -1211,7 +1999,7 @@ def start_mass_parsing():
         logging.info("Configuration loaded successfully")
     else:
         logging.error("Configuration loading failed")
-        
+
     if config.BRIEF_CONSOLE:
         print("PARSE_WIKI_DETAILS...", end=" ", flush=True)
     else:
@@ -1234,40 +2022,70 @@ def start_mass_parsing():
         'no_infobox': [], 'duplicates': [], 'upgrades': [], 'out_of_class': [],
         'taxonomy_errors': [], 'fetch_errors': []
     }
-    
+
     session = requests.Session()
     session.headers.update(HEADERS)
-
     if USE_PARALLEL:
         logging.info(f"Mode: PARALLEL (Workers: {MAX_WORKERS})")
         adapter = requests.adapters.HTTPAdapter(pool_connections=MAX_WORKERS, pool_maxsize=MAX_WORKERS)
         session.mount('https://', adapter)
+    else:
+        logging.info("Mode: SINGLE-THREADED")
+
+    prefetch_started = time.monotonic()
+    pages_loaded, pages_total, pages_failed = prefetch_pages(session, target_pages)
+    _end_console_progress()
+    templates_loaded, templates_missing, missing_names = prefetch_taxonomy_templates(session, target_pages)
+    _end_console_progress()
+    prefetch_elapsed = time.monotonic() - prefetch_started
+
+    log_summary = (
+        f"Preload OK: pages {pages_loaded}/{pages_total} loaded, "
+        f"taxonomy templates {templates_loaded} loaded, {templates_missing} missing"
+    )
+    if pages_failed:
+        log_summary += f"; failed pages: {', '.join(pages_failed)}"
+    if missing_names:
+        log_summary += f"; missing templates: {', '.join(missing_names)}"
+    log_summary += f"; elapsed {prefetch_elapsed:.1f}s"
+    logging.info(log_summary)
+
+    if not config.BRIEF_CONSOLE:
+        console_summary = f"Preload: {pages_loaded} pages, {templates_loaded} templates"
+        if templates_missing:
+            console_summary += f" ({templates_missing} missing)"
+        print(console_summary)
+
+    if USE_PARALLEL:
         with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
             futures = [
                 executor.submit(
-                    process_single_taxon, 
-                    item['name'], item['url'], item['status'], 
+                    process_single_taxon,
+                    item['name'], item['url'], item['status'],
                     session, all_results, reports
-                ) 
+                )
                 for item in target_pages
             ]
-            for i, future in enumerate(futures, 1):
-                future.result()
-                if not config.BRIEF_CONSOLE:
-                    sys.stdout.write(f"\rParsing... [{i}/{total}]")
-                    sys.stdout.flush()
+            try:
+                for i, future in enumerate(futures, 1):
+                    future.result()
+                    if not config.BRIEF_CONSOLE:
+                        sys.stdout.write(f"\rParsing... [{i}/{total}]")
+                        sys.stdout.flush()
+            except WikiUnavailableError:
+                for future in futures:
+                    future.cancel()
+                raise
     else:
-        logging.info("Mode: SINGLE-THREADED")
         for i, item in enumerate(target_pages, 1):
             process_single_taxon(
-                item['name'], item['url'], item['status'], 
+                item['name'], item['url'], item['status'],
                 session, all_results, reports
             )
             if not config.BRIEF_CONSOLE:
                 sys.stdout.write(f"\rParsing... [{i}/{total}]")
                 sys.stdout.flush()
 
-    # Последовательный повтор страниц, которые не скачались (transient 429/timeout)
     failed_fetches = list(reports['fetch_errors'])
     if failed_fetches:
         logging.warning(f"Retrying {len(failed_fetches)} failed page(s) sequentially...")
@@ -1288,30 +2106,24 @@ def start_mass_parsing():
 
     if not config.BRIEF_CONSOLE:
         print("\nParsing completed.")
-    
-    # [!] Формируем сообщения
+
     species_count_msg = f"Total species extracted: {len(all_results)}"
     size_mb = total_bytes_downloaded / (1024 * 1024)
     size_report = f"Total data downloaded: {size_mb:.2f} MB"
-    
-    # В логи пишется всё (включая размер данных)
+
     logging.info("Parsing completed.")
     logging.info(species_count_msg)
     logging.info(size_report)
 
-    # В консоль пишется ТОЛЬКО количество видов (без размера данных)
     if not config.BRIEF_CONSOLE:
         print(species_count_msg)
         if reports['fetch_errors']:
             print(f"[WARNING] Failed to fetch {len(reports['fetch_errors'])} page(s); see log.")
 
-    # Сохраняем результаты
     save_to_csv(all_results, OUTPUT_FILE)
-
     taxonomy_engine.export_tree(CLASSIFICATION_FILE)
 
-    # Итоговый аудит лога
-    logging.info("=== FINAL DATA FETCH REPORT ===")
+    logging.info("=== WIKI PARSING SUMMARY ===")
     final_sections = [
         ('SCIENTIFIC MIGRATIONS FOUND', reports['hist_notes']),
         ('FOUND AS ALIASES', reports['found_as']),
@@ -1326,7 +2138,8 @@ def start_mass_parsing():
     ]
     for idx, (title, items) in enumerate(final_sections, 1):
         logging.info(f"[{idx}] {title} ({len(items)})")
-        for item in items: logging.info(item)
+        for item in items:
+            logging.info(item)
 
     if not config.BRIEF_CONSOLE:
         print("Script ended: PARSE_WIKI_DETAILS")
@@ -1343,12 +2156,17 @@ def save_to_csv(all_results, filename):
             for res in all_results:
                 clean_row = {k: (" ".join(str(v).split()) if isinstance(v, str) else v) for k, v in res.items()}
                 writer.writerow(clean_row)
-        logging.info(f"Raw fauna data saved to: {os.path.abspath(filename)}")
+        logging.info(f"Raw Wikipedia fauna saved to: {os.path.abspath(filename)}")
         if not config.BRIEF_CONSOLE:
-            print(f"Raw fauna data saved to: {os.path.abspath(filename)}")
+            print(f"Raw Wikipedia fauna saved to: {os.path.abspath(filename)}")
     except Exception as e:
         logging.error(f"Could not save to CSV: {e}")
 
 
 if __name__ == "__main__":
-    start_mass_parsing()
+    try:
+        start_mass_parsing()
+    except WikiUnavailableError as e:
+        logging.error(str(e))
+        print(f"\n[ERROR] {e}", flush=True)
+        sys.exit(1)
