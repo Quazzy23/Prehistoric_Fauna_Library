@@ -20,6 +20,9 @@ INPUT_CSV = os.path.join(BASE_DIR, internal_config.WIKI_FAUNA_SYNCED_CSV)
 GEO_CSV = os.path.join(BASE_DIR, internal_config.GEOCHRONOLOGY_REF_CSV)
 CLASSIFICATION_CSV = os.path.join(BASE_DIR, internal_config.WIKI_TAXONOMY_TREE_CSV)
 CATALOG_JSON = os.path.join(BASE_DIR, internal_config.MASTER_CATALOG)
+PBDB_DATA_PATH = os.path.join(BASE_DIR, internal_config.PBDB_FAUNA_JSON)
+FORMATIONS_JSON = os.path.join(BASE_DIR, internal_config.FORMATIONS_JSON)
+PBDB_FORMATIONS_JSON = os.path.join(BASE_DIR, internal_config.PBDB_FORMATIONS_JSON)
 
 DB_DIR = os.path.join(BASE_DIR, "database")
 DB_FILE = os.path.join(DB_DIR, internal_config.DB_NAME)
@@ -32,6 +35,10 @@ LOG_FILE = os.path.join(internal_config.LOGS_DIR, "build_db.log")
 os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
 
 MISSING_VAL = "-"
+
+OCCURRENCE_STATUS_VALID = "valid"
+OCCURRENCE_STATUS_DUBIOUS = "dubious"
+OCCURRENCE_AGE_TOLERANCE_MA = 2.5
 
 logging.basicConfig(
     level=logging.INFO,
@@ -60,9 +67,282 @@ def to_float_or_none(val):
         return None
 
 
-def existing_table_columns(cursor, table_name):
-    cursor.execute(f"PRAGMA table_info([{table_name}])")
-    return [row[1] for row in cursor.fetchall()]
+def clean_text(val):
+    text = str(val if val is not None else "").strip()
+    return "" if text == "-" else text
+
+
+def normalize_formation_key(value):
+    text = str(value or "").strip()
+    if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+        text = text[1:-1].strip()
+    return " ".join(text.split()).casefold()
+
+
+def build_formation_age_index(formations):
+    index = {}
+    if not isinstance(formations, dict):
+        return index
+    for name, record in formations.items():
+        key = normalize_formation_key(name)
+        if not key or not isinstance(record, dict):
+            continue
+        index[key] = (
+            to_float_or_none(record.get("max_ma")),
+            to_float_or_none(record.get("min_ma")),
+        )
+    return index
+
+
+def build_stage_interval_index(geo_rows):
+    index = []
+    boundaries = []
+    for row in geo_rows or []:
+        if not isinstance(row, dict):
+            continue
+        stage_name = clean_text(row.get("stage"))
+        base_ma = to_float_or_none(row.get("start_ma"))
+        if base_ma is None:
+            continue
+        boundaries.append((base_ma, stage_name))
+    boundaries.sort(key=lambda item: item[0])
+    previous_base = 0.0
+    for base_ma, stage_name in boundaries:
+        if stage_name:
+            index.append((stage_name.casefold(), previous_base, base_ma))
+        previous_base = base_ma
+    return index
+
+
+def get_stages_for_interval(age_max, age_min, stage_intervals):
+    if not stage_intervals:
+        return set()
+    interval_max = max(age_max, age_min)
+    interval_min = min(age_max, age_min)
+    return {
+        stage_name
+        for stage_name, top_ma, base_ma in stage_intervals
+        if interval_max >= top_ma and interval_min <= base_ma
+    }
+
+
+def classify_occurrence(
+    species_age_max,
+    species_age_min,
+    formation_name,
+    formation_ages,
+    stage_intervals=None,
+):
+    species_max = to_float_or_none(species_age_max)
+    species_min = to_float_or_none(species_age_min)
+    if species_max is None or species_min is None:
+        return OCCURRENCE_STATUS_VALID
+    if species_max < species_min:
+        species_max, species_min = species_min, species_max
+
+    record = (formation_ages or {}).get(normalize_formation_key(formation_name))
+    if not record:
+        return OCCURRENCE_STATUS_VALID
+    formation_max, formation_min = record
+    if formation_max is None or formation_min is None:
+        return OCCURRENCE_STATUS_VALID
+    if formation_max < formation_min:
+        formation_max, formation_min = formation_min, formation_max
+
+    if formation_min <= species_max and formation_max >= species_min:
+        return OCCURRENCE_STATUS_VALID
+
+    age_gap = max(formation_min - species_max, species_min - formation_max)
+    if age_gap <= OCCURRENCE_AGE_TOLERANCE_MA:
+        return OCCURRENCE_STATUS_VALID
+
+    species_stages = get_stages_for_interval(species_max, species_min, stage_intervals)
+    formation_stages = get_stages_for_interval(formation_max, formation_min, stage_intervals)
+    if species_stages & formation_stages:
+        return OCCURRENCE_STATUS_VALID
+
+    return OCCURRENCE_STATUS_DUBIOUS
+
+
+def species_pbdb_key(row):
+    genus = clean_text(row.get("genus"))
+    species = clean_text(row.get("species"))
+    return " ".join(f"{genus} {species}".split()).lower()
+
+
+def get_pbdb_occurrences(row, pbdb_index):
+    record = (pbdb_index or {}).get(species_pbdb_key(row))
+    if not isinstance(record, dict):
+        return []
+    occurrences = record.get("occurrences")
+    if not isinstance(occurrences, list):
+        return []
+    return [occ for occ in occurrences if isinstance(occ, dict)]
+
+
+def load_existing_occurrences():
+    if not os.path.exists(DB_FILE):
+        return {}
+    result = {}
+    try:
+        conn = sqlite3.connect(DB_FILE)
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+            (internal_config.TABLE_OCCURRENCES,),
+        )
+        if not cursor.fetchone():
+            conn.close()
+            return {}
+        columns = [
+            row[1]
+            for row in cursor.execute(
+                f"PRAGMA table_info([{internal_config.TABLE_OCCURRENCES}])"
+            ).fetchall()
+        ]
+        has_status = "status" in columns
+        select_status = "status" if has_status else "'' AS status"
+        cursor.execute(
+            f"SELECT asset_id, formation, cc, state, lat, lng, paleolat, paleolng, "
+            f"{select_status} FROM [{internal_config.TABLE_OCCURRENCES}]"
+        )
+        for asset_id, formation, cc, state, lat, lng, paleolat, paleolng, status in cursor.fetchall():
+            key = str(asset_id or "").strip()
+            if not key:
+                continue
+            result.setdefault(key, []).append({
+                "formation": formation,
+                "cc": cc,
+                "state": state,
+                "lat": lat,
+                "lng": lng,
+                "paleolat": paleolat,
+                "paleolng": paleolng,
+                "status": status,
+            })
+        conn.close()
+    except Exception as e:
+        logging.warning(f"Failed to read existing occurrences: {e}")
+        return {}
+    return result
+
+
+def normalize_formation_record(record):
+    if not isinstance(record, dict):
+        return None, None, "", "pbdb"
+    source = str(record.get("source") or "pbdb").strip().lower()
+    if source not in ("wiki", "geo", "pbdb"):
+        source = "pbdb"
+    return (
+        to_float_or_none(record.get("max_ma")),
+        to_float_or_none(record.get("min_ma")),
+        str(record.get("cc") or "").strip(),
+        source,
+    )
+
+
+def ensure_formations_schema(cursor):
+    table = internal_config.TABLE_FORMATIONS
+    cursor.execute(f"PRAGMA table_info([{table}])")
+    columns = [row[1] for row in cursor.fetchall()]
+    if not columns:
+        cursor.execute(f"""
+            CREATE TABLE [{table}] (
+                formation TEXT PRIMARY KEY,
+                max_ma REAL,
+                min_ma REAL,
+                cc TEXT,
+                source TEXT
+            )""")
+        return
+    if "source" not in columns:
+        cursor.execute(f"ALTER TABLE [{table}] ADD COLUMN source TEXT")
+    if "geo_ref" in columns:
+        temp_table = f"{table}__new"
+        cursor.execute(f"DROP TABLE IF EXISTS [{temp_table}]")
+        cursor.execute(f"""
+            CREATE TABLE [{temp_table}] (
+                formation TEXT PRIMARY KEY,
+                max_ma REAL,
+                min_ma REAL,
+                cc TEXT,
+                source TEXT
+            )""")
+        cursor.execute(
+            f"INSERT INTO [{temp_table}] (formation, max_ma, min_ma, cc, source) "
+            f"SELECT formation, max_ma, min_ma, cc, source FROM [{table}]"
+        )
+        cursor.execute(f"DROP TABLE [{table}]")
+        cursor.execute(f"ALTER TABLE [{temp_table}] RENAME TO [{table}]")
+        logging.info(f"Removed legacy geo_ref column from table: {table}")
+
+
+def sync_formations_table(cursor, current_metadata):
+    ensure_formations_schema(cursor)
+    cursor.execute(
+        f"SELECT formation, max_ma, min_ma, cc, source FROM [{internal_config.TABLE_FORMATIONS}]"
+    )
+    existing_rows = {}
+    for formation, max_ma, min_ma, cc, source in cursor.fetchall():
+        name = str(formation or "").strip()
+        if name:
+            source_value = str(source or "pbdb").strip().lower()
+            if source_value not in ("wiki", "geo", "pbdb"):
+                source_value = "pbdb"
+            existing_rows[name] = (
+                to_float_or_none(max_ma),
+                to_float_or_none(min_ma),
+                str(cc or "").strip(),
+                source_value,
+            )
+
+    metadata = {
+        str(name).strip(): record
+        for name, record in (current_metadata or {}).items()
+        if str(name).strip()
+    }
+    metadata_lower = {name.casefold(): record for name, record in metadata.items()}
+
+    cursor.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+    )
+    occurrence_tables = [
+        name for (name,) in cursor.fetchall() if name.endswith("_occurrences")
+    ]
+    referenced = set()
+    for table_name in occurrence_tables:
+        cursor.execute(
+            f"SELECT DISTINCT TRIM(formation) FROM [{table_name}] "
+            "WHERE formation IS NOT NULL AND TRIM(formation) <> ''"
+        )
+        referenced.update(
+            str(formation).strip()
+            for (formation,) in cursor.fetchall()
+            if formation is not None and str(formation).strip()
+        )
+
+    rows = []
+    for formation in sorted(referenced, key=lambda x: x.casefold()):
+        if formation in metadata:
+            max_ma, min_ma, cc, source = normalize_formation_record(metadata[formation])
+        elif formation.casefold() in metadata_lower:
+            max_ma, min_ma, cc, source = normalize_formation_record(
+                metadata_lower[formation.casefold()]
+            )
+        elif formation in existing_rows:
+            max_ma, min_ma, cc, source = existing_rows[formation]
+        else:
+            max_ma, min_ma, cc, source = None, None, "", "pbdb"
+        rows.append((formation, max_ma, min_ma, cc, source))
+
+    cursor.execute(f"DELETE FROM [{internal_config.TABLE_FORMATIONS}]")
+    cursor.executemany(
+        f"INSERT INTO [{internal_config.TABLE_FORMATIONS}] "
+        "(formation, max_ma, min_ma, cc, source) VALUES (?,?,?,?,?)",
+        rows,
+    )
+    logging.info(f"Formations table: OK ({len(rows)} unique formations)")
+
 
 def build_database():
     logging.info("--- SCRIPT START: BUILD_DB ---")
@@ -78,6 +358,8 @@ def build_database():
 
     # 1. ПРЕДВАРИТЕЛЬНЫЙ ПОДСЧЕТ И ЗАГРУЗКА ДАННЫХ
     data_geo, data_taxo, data_species = [], [], []
+    data_formations = {}
+    pbdb_index = {}
     
     try:
         # Геохронология
@@ -93,6 +375,30 @@ def build_database():
             with open(CLASSIFICATION_CSV, 'r', encoding='utf-8-sig') as f:
                 data_taxo = list(csv.reader(f, delimiter=';'))
                 logging.info(f"Detected {len(data_taxo)-1} taxonomy branches")
+
+        # Формации (метаданные для глобальной таблицы formations)
+        formations_source = FORMATIONS_JSON if os.path.exists(FORMATIONS_JSON) else PBDB_FORMATIONS_JSON
+        if os.path.exists(formations_source):
+            logging.info(f"Opening formations source: {formations_source}")
+            with open(formations_source, 'r', encoding='utf-8') as f:
+                loaded_formations = json.load(f)
+            if isinstance(loaded_formations, dict):
+                data_formations = loaded_formations
+                logging.info(f"Detected {len(data_formations)} formation metadata records")
+
+        # Находки PBDB: источник — research-слой
+        if os.path.exists(PBDB_DATA_PATH):
+            logging.info(f"Opening PBDB source: {PBDB_DATA_PATH}")
+            with open(PBDB_DATA_PATH, 'r', encoding='utf-8') as f:
+                loaded_pbdb = json.load(f)
+            if isinstance(loaded_pbdb, dict):
+                for key, record in loaded_pbdb.items():
+                    if not isinstance(record, dict):
+                        continue
+                    normalized_key = " ".join(str(key).strip().split()).lower()
+                    if normalized_key:
+                        pbdb_index[normalized_key] = record
+                logging.info(f"Detected {len(pbdb_index)} PBDB species records")
 
         # Виды: источник — мастер-каталог (fallback — research CSV)
         def species_sort_key(x):
@@ -129,16 +435,22 @@ def build_database():
         msg = f"Failed to read source CSV files: {e}"
         print(f"[ERROR] {msg}")
         logging.error(msg)
-        return
+        return False
+
+    existing_occurrences = load_existing_occurrences()
+    formation_ages = build_formation_age_index(data_formations)
+    stage_intervals = build_stage_interval_index(data_geo)
+
+    def get_species_occurrences(row):
+        if species_pbdb_key(row) in pbdb_index:
+            return get_pbdb_occurrences(row, pbdb_index)
+        asset_id = clean_text(row.get("asset_id")) or f"{clean_text(row.get('genus'))}_{clean_text(row.get('species'))}"
+        return existing_occurrences.get(asset_id, [])
 
     n_species = len(data_species)
     n_geo = len(data_geo)
     n_taxo = len(data_taxo) - 1 if len(data_taxo) > 0 else 0
-    n_occ = 0
-    for row in data_species:
-        occ_list = row.get("occurrences")
-        if isinstance(occ_list, list):
-            n_occ += sum(1 for occ in occ_list if isinstance(occ, dict))
+    n_occ = sum(len(get_species_occurrences(row)) for row in data_species)
     total_items = n_species + n_geo + n_taxo + n_occ
 
     if not config.BRIEF_CONSOLE:
@@ -155,56 +467,44 @@ def build_database():
         cursor = conn.cursor()
         logging.info(f"Connected to SQLite: {DB_FILE}")
         
-        # [!] 3. ТОЧЕЧНАЯ ОЧИСТКА ТОЛЬКО ТАБЛИЦ ТЕКУЩЕГО РЕЖИМА
-        # Удаляем ТОЛЬКО таблицы текущей группы (например, dinosaurs и dinosaurs_taxonomy),
-        # не трогая таблицы других животных (ichthyosaurs, pterosaurs и др.)
+        # [!] 3. ТОЧЕЧНАЯ ОЧИСТКА ТОЛЬКО ТАБЛИЦ ТЕКУЩЕЙ ГРУППЫ
+        # Таблицы группы имеют префикс <mode>_ и не затрагивают другие группы.
         logging.info(f"Refreshing tables for mode [{config.RESEARCH_MODE}]...")
-        
-        old_species_table = internal_config.TABLE_SPECIES
+
+        # Разовая миграция со старой плоской схемы: <mode> (виды) + общая occurrences.
+        legacy_species_table = config.RESEARCH_MODE
         cursor.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
-            (old_species_table,),
+            (legacy_species_table,),
         )
-        old_asset_ids = set()
         if cursor.fetchone():
-            old_cols = existing_table_columns(cursor, old_species_table)
-            if "asset_id" in old_cols:
-                cursor.execute(f"SELECT asset_id FROM [{old_species_table}]")
-                old_asset_ids.update(
-                    str(r[0]).strip() for r in cursor.fetchall()
-                    if r and r[0] is not None and str(r[0]).strip()
-                )
-            elif "genus" in old_cols and "species" in old_cols:
-                cursor.execute(f"SELECT genus, species FROM [{old_species_table}]")
-                for genus, species in cursor.fetchall():
-                    if genus and species:
-                        old_asset_ids.add(f"{genus}_{species}")
+            current_tables = {
+                internal_config.TABLE_SPECIES,
+                internal_config.TABLE_TAXONOMY,
+                internal_config.TABLE_OCCURRENCES,
+            }
+            for legacy_table in (legacy_species_table, "occurrences"):
+                if legacy_table in current_tables:
+                    continue
+                cursor.execute(f"DROP TABLE IF EXISTS [{legacy_table}]")
+                try:
+                    cursor.execute("DELETE FROM sqlite_sequence WHERE name = ?", (legacy_table,))
+                except sqlite3.OperationalError:
+                    pass
+                logging.info(f"Dropped legacy table: {legacy_table}")
 
         mode_tables = [
             internal_config.TABLE_SPECIES,
             internal_config.TABLE_TAXONOMY,
+            internal_config.TABLE_OCCURRENCES,
         ]
         for t_name in mode_tables:
             cursor.execute(f"DROP TABLE IF EXISTS [{t_name}]")
             try:
                 cursor.execute("DELETE FROM sqlite_sequence WHERE name = ?", (t_name,))
-            except:
+            except sqlite3.OperationalError:
                 pass
             logging.info(f"Dropped existing mode table: {t_name}")
-
-        if old_asset_ids:
-            cursor.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
-                (internal_config.TABLE_OCCURRENCES,),
-            )
-            if cursor.fetchone():
-                cursor.executemany(
-                    f"DELETE FROM [{internal_config.TABLE_OCCURRENCES}] WHERE asset_id = ?",
-                    [(asset_id,) for asset_id in sorted(old_asset_ids)],
-                )
-                logging.info(
-                    f"Removed old occurrences for {len(old_asset_ids)} assets of mode [{config.RESEARCH_MODE}]"
-                )
 
         conn.commit()
         
@@ -214,19 +514,20 @@ def build_database():
             CREATE TABLE [{internal_config.TABLE_SPECIES}] (
                 asset_id TEXT,
                 genus TEXT, species TEXT, is_type BOOLEAN, is_extant BOOLEAN,
-                status TEXT, pbdb_taxon_status TEXT, type_specimen TEXT,
-                clade TEXT, stage TEXT, age_ma TEXT, author TEXT, year INTEGER
+                status TEXT, pbdb_status TEXT, type_specimen TEXT,
+                clade TEXT, stage TEXT, age_max REAL, age_min REAL, author TEXT, year INTEGER
             )""")
 
-        # Общая таблица находок PBDB (связь с видом по asset_id)
+        # Таблица находок PBDB текущей группы (связь с видом по asset_id)
         cursor.execute(f"""
-            CREATE TABLE IF NOT EXISTS [{internal_config.TABLE_OCCURRENCES}] (
+            CREATE TABLE [{internal_config.TABLE_OCCURRENCES}] (
                 asset_id TEXT,
                 formation TEXT, cc TEXT, state TEXT,
-                lat REAL, lng REAL, paleolat REAL, paleolng REAL
+                lat REAL, lng REAL, paleolat REAL, paleolng REAL,
+                status TEXT
             )""")
         cursor.execute(
-            f"CREATE INDEX IF NOT EXISTS [idx_occurrences_asset_id] "
+            f"CREATE INDEX [idx_{internal_config.TABLE_OCCURRENCES}_asset_id] "
             f"ON [{internal_config.TABLE_OCCURRENCES}] (asset_id)"
         )
 
@@ -238,6 +539,9 @@ def build_database():
                 eon TEXT, era TEXT, period TEXT, epoch TEXT, stage TEXT, start_ma REAL, uncertainty REAL
             )""")
 
+        # Общая таблица формаций (наполняется после импорта находок всех групп)
+        ensure_formations_schema(cursor)
+
         # Таблица таксономии текущего режима
         if len(data_taxo) > 0:
             logging.info(f"Creating table: {internal_config.TABLE_TAXONOMY}")
@@ -248,7 +552,11 @@ def build_database():
         msg = f"Database structure creation failed: {e}"
         print(f"[ERROR] {msg}")
         logging.error(msg)
-        return
+        try:
+            conn.close()
+        except Exception:
+            pass
+        return False
 
     # 4. ИМПОРТ ДАННЫХ
     current_progress = 0
@@ -302,6 +610,7 @@ def build_database():
     # В) Виды и находки PBDB
     logging.info("Starting Species import...")
     imported_occ = 0
+    imported_dubious = 0
     try:
         for row in data_species:
             is_catalog = "asset_id" in row
@@ -314,7 +623,8 @@ def build_database():
             pbdb_status_val = (row.get('pbdb_taxon_status') or "") if is_catalog else ""
             type_specimen_val = (row.get('type_specimen') or "") if is_catalog else ""
             stage_val = row.get('geo_stage') if is_catalog else row.get('stage')
-            age_val = row.get('age_ma') if is_catalog else row.get('age')
+            age_max_val = to_float_or_none(row.get('age_max'))
+            age_min_val = to_float_or_none(row.get('age_min'))
 
             is_type_val = row.get('is_type', 'False')
             is_extant_val = to_extant_bool(row.get('is_extant'))
@@ -325,12 +635,12 @@ def build_database():
 
             cursor.execute(f"""
                 INSERT INTO [{internal_config.TABLE_SPECIES}] 
-                (asset_id, genus, species, is_type, is_extant, status, pbdb_taxon_status,
-                 type_specimen, clade, stage, age_ma, author, year)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (asset_id, genus, species, is_type, is_extant, status, pbdb_status,
+                 type_specimen, clade, stage, age_max, age_min, author, year)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (asset_id_val, row['genus'], row['species'], is_type_val, is_extant_val,
                  status_val, pbdb_status_val, type_specimen_val,
-                 row.get('clade'), stage_val, age_val,
+                 row.get('clade'), stage_val, age_max_val, age_min_val,
                  row.get('author'), year_val))
 
             current_progress += 1
@@ -339,7 +649,7 @@ def build_database():
                 sys.stdout.flush()
                 time.sleep(0.0001)
 
-            occurrences = row.get("occurrences") if is_catalog else []
+            occurrences = get_species_occurrences(row)
             cursor.execute(
                 f"DELETE FROM [{internal_config.TABLE_OCCURRENCES}] WHERE asset_id = ?",
                 (asset_id_val,),
@@ -348,43 +658,62 @@ def build_database():
                 for occ in occurrences:
                     if not isinstance(occ, dict):
                         continue
+                    formation_val = clean_text(occ.get('formation'))
+                    occ_status = classify_occurrence(
+                        age_max_val,
+                        age_min_val,
+                        formation_val,
+                        formation_ages,
+                        stage_intervals,
+                    )
                     cursor.execute(f"""
                         INSERT INTO [{internal_config.TABLE_OCCURRENCES}]
-                        (asset_id, formation, cc, state, lat, lng, paleolat, paleolng)
-                        VALUES (?,?,?,?,?,?,?,?)""",
+                        (asset_id, formation, cc, state, lat, lng, paleolat, paleolng, status)
+                        VALUES (?,?,?,?,?,?,?,?,?)""",
                         (
                             asset_id_val,
-                            occ.get('formation', '') or '',
-                            occ.get('cc', '') or '',
-                            occ.get('state', '') or '',
+                            formation_val,
+                            clean_text(occ.get('cc')),
+                            clean_text(occ.get('state')),
                             to_float_or_none(occ.get('lat')),
                             to_float_or_none(occ.get('lng')),
                             to_float_or_none(occ.get('paleolat')),
                             to_float_or_none(occ.get('paleolng')),
+                            occ_status,
                         ))
                     imported_occ += 1
+                    if occ_status == OCCURRENCE_STATUS_DUBIOUS:
+                        imported_dubious += 1
                     current_progress += 1
                     if not config.BRIEF_CONSOLE:
                         sys.stdout.write(f"\rImporting... [{current_progress}/{total_items}]")
                         sys.stdout.flush()
         logging.info(f"Species table: OK (Imported {n_species} records)")
-        logging.info(f"Occurrences table: OK (Imported {imported_occ} records)")
+        logging.info(
+            f"Occurrences table: OK (Imported {imported_occ} records; "
+            f"valid: {imported_occ - imported_dubious}, dubious: {imported_dubious})"
+        )
     except Exception as e: 
         errors.append(f"Species import failed: {e}")
+
+    try:
+        sync_formations_table(cursor, data_formations)
+    except Exception as e:
+        errors.append(f"Formations sync failed: {e}")
 
     conn.commit()
     conn.close()
 
     if not config.BRIEF_CONSOLE:
         print()
-    if not errors:
-        if not config.BRIEF_CONSOLE:
-            print("Import completed.")
-        logging.info("Import completed successfully.")
-    else:
+    if errors:
         for err in errors:
             print(f"[ERROR] {err}")
             logging.error(err)
+        logging.info("--- SCRIPT END: BUILD_DB (FAILED) ---")
+        return False
+
+    logging.info("Import completed successfully.")
 
     # 5. SQL ФАЙЛ (из шаблона)
     if os.path.exists(T_SQL):
@@ -393,22 +722,37 @@ def build_database():
             with open(T_SQL, "r", encoding="utf-8") as f:
                 sql_template = f.read()
             
-            sql_content = sql_template.format(table_species=internal_config.TABLE_SPECIES)
+            sql_content = sql_template.format(
+                table_species=internal_config.TABLE_SPECIES,
+                table_taxonomy=internal_config.TABLE_TAXONOMY,
+                table_occurrences=internal_config.TABLE_OCCURRENCES,
+                table_formations=internal_config.TABLE_FORMATIONS,
+                table_geology=internal_config.TABLE_GEOLOGY,
+            )
             with open(SQL_FILE, 'w', encoding='utf-8') as f: 
                 f.write(sql_content)
             logging.info(f"SQL queries template created from file.")
         except Exception as e:
-            logging.error(f"SQL template failed: {e}")
+            msg = f"SQL template failed: {e}"
+            logging.error(msg)
+            print(f"[ERROR] {msg}")
+            logging.info("--- SCRIPT END: BUILD_DB (FAILED) ---")
+            return False
 
     logging.info(f"Database saved to {DB_FILE}")
-    
+    logging.info(f"SQL queries saved to {SQL_FILE}")
+    logging.info(f"--- SCRIPT END: BUILD_DB ---")
+
     if config.BRIEF_CONSOLE:
         print(f"Database saved ({total_items} records)")
     else:
-        print(f"Database saved to {DB_FILE}")
-        print(f"SQL queries saved to {SQL_FILE}")
+        print("Import completed.")
+        print(f"Imported records: species {n_species}, geochronology {n_geo}, taxonomy {n_taxo}, occurrences {imported_occ}")
+        print(f"Database saved to: {DB_FILE}")
+        print(f"SQL queries saved to: {SQL_FILE}")
         print("Script ended: BUILD_DB")
-    logging.info(f"--- SCRIPT END: BUILD_DB ---")
+    return True
 
 if __name__ == "__main__":
-    build_database()
+    if not build_database():
+        sys.exit(1)

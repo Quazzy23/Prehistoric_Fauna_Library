@@ -35,7 +35,7 @@ USER_AGENT_CONTACT = "https://github.com/Quazzy23/Prehistoric_Fauna_Library"
 
 # ПРОИЗВОДИТЕЛЬНОСТЬ (PERFORMANCE)
 # USE_PARALLEL: внутренний переключатель многопоточного парсинга.
-# MAX_WORKERS: общий предел потоков; сетевая предзагрузка и PBDB ограничены 8.
+# MAX_WORKERS: общий предел потоков; Википедия и PBDB дополнительно ограничены в своих парсерах.
 USE_PARALLEL = True
 MAX_WORKERS = 8
 
@@ -44,6 +44,30 @@ PBDB_API_URL = "https://paleobiodb.org/data1.2"
 PBDB_OCCURRENCE_FIELDS = [
     "formation", "cc", "state", "lat", "lng", "paleolat", "paleolng",
 ]
+PBDB_UNKNOWN_FORMATION_MARKERS = {
+    "?", "unknown", "unidentified", "undetermined", "indet", "n/a", "na", "none",
+}
+
+# СПРАВОЧНИК СТРАН (UNICODE CLDR)
+CLDR_RELEASE = "49.1.0"
+CLDR_TERRITORIES_URL = (
+    "https://raw.githubusercontent.com/unicode-org/cldr-json/"
+    f"{CLDR_RELEASE}/cldr-json/cldr-localenames-full/main/en/territories.json"
+)
+# Служебные океанические коды PBDB (config.txt?show=countries), не страны
+PBDB_OCEAN_CODES = {
+    "O1": "Arctic Ocean",
+    "O2": "North Atlantic Ocean",
+    "O3": "South Atlantic Ocean",
+    "O4": "North Pacific Ocean",
+    "O5": "South Pacific Ocean",
+    "O6": "Indian Ocean",
+    "O7": "Southern Ocean",
+}
+# Дополнительные названия частей стран, отсутствующие в CLDR (ISO 3166-2:GB)
+EXTRA_COUNTRY_ALIASES = {
+    "GB": ("England", "Scotland", "Wales", "Northern Ireland"),
+}
 
 # НАСТРОЙКИ ИСТОЧНИКОВ (SOURCE MAPPING: CLADE TREE CRAWLER)
 # start_article — начальная статья (откуда начинаем обход)
@@ -106,7 +130,13 @@ WIKI_SETTINGS = {
 DB_DIR = "database"
 DB_NAME = "prehistoric_library.sqlite"
 TABLE_GEOLOGY = "geological_time"  # Общая таблица геохронологии для всех групп
-TABLE_OCCURRENCES = "occurrences"  # Общая таблица находок PBDB (связь по asset_id)
+TABLE_FORMATIONS = "formations"  # Общая таблица формаций для всех групп
+MODE_TABLE_SUFFIXES = ("species", "taxonomy", "occurrences")
+
+
+def mode_table_names(mode):
+    """Возвращает таблицы группы с префиксом режима: <mode>_species/_taxonomy/_occurrences."""
+    return {suffix: f"{mode}_{suffix}" for suffix in MODE_TABLE_SUFFIXES}
 
 # ЕДИНЫЕ БАЗОВЫЕ ИМЕНА ПАПОК
 CUSTOM_LISTS_DIR = "custom_lists"
@@ -144,18 +174,21 @@ def build_mode_values(mode):
     sources_dir = os.path.join(storage_root, "sources")
     parsed_dir = os.path.join(storage_root, "parsed")
     tables_dir = os.path.join(storage_root, "tables")
+    mode_tables = mode_table_names(mode)
 
     return {
         "WIKI_START_URL": start_url,
         "WIKI_STOP_URL": stop_url,
         "TAXONOMY_START_NODE": current.get("taxonomy_node", "Dinosauromorpha"),
-        "TABLE_SPECIES": mode,
-        "TABLE_TAXONOMY": f"{mode}_taxonomy",
+        "TABLE_SPECIES": mode_tables["species"],
+        "TABLE_TAXONOMY": mode_tables["taxonomy"],
+        "TABLE_OCCURRENCES": mode_tables["occurrences"],
         "STORAGE_ROOT": storage_root,
         # sources/ — внешние списки и справочники
         "SOURCES_DIR": sources_dir,
         "TARGET_PAGES_CSV": os.path.join(sources_dir, "wiki_target_pages.csv"),
         "GEOCHRONOLOGY_REF_CSV": os.path.join(sources_dir, "geochronology_ref.csv"),
+        "CLDR_TERRITORIES_JSON": os.path.join(sources_dir, "cldr_territories_en.json"),
         # parsed/ — первичные результаты парсинга
         "PARSED_DIR": parsed_dir,
         "WIKI_FAUNA_RAW_CSV": os.path.join(parsed_dir, "wiki_fauna_raw.csv"),
@@ -164,6 +197,8 @@ def build_mode_values(mode):
         "TABLES_DIR": tables_dir,
         "WIKI_FAUNA_SYNCED_CSV": os.path.join(tables_dir, "wiki_fauna_synced.csv"),
         "PBDB_FAUNA_JSON": os.path.join(tables_dir, "pbdb_fauna.json"),
+        "PBDB_FORMATIONS_JSON": os.path.join(tables_dir, "pbdb_formations.json"),
+        "FORMATIONS_JSON": os.path.join(tables_dir, "formations.json"),
         # Служебные данные research-режима
         "SNAPSHOTS_DIR": os.path.join(storage_root, "snapshots"),
         "MASTER_CATALOG": os.path.join(CATALOG_DIR, f"{mode}.json"),
@@ -180,16 +215,20 @@ WIKI_STOP_URL = _mode_values["WIKI_STOP_URL"]
 TAXONOMY_START_NODE = _mode_values["TAXONOMY_START_NODE"]
 TABLE_SPECIES = _mode_values["TABLE_SPECIES"]
 TABLE_TAXONOMY = _mode_values["TABLE_TAXONOMY"]
+TABLE_OCCURRENCES = _mode_values["TABLE_OCCURRENCES"]
 STORAGE_ROOT = _mode_values["STORAGE_ROOT"]
 SOURCES_DIR = _mode_values["SOURCES_DIR"]
 TARGET_PAGES_CSV = _mode_values["TARGET_PAGES_CSV"]
 GEOCHRONOLOGY_REF_CSV = _mode_values["GEOCHRONOLOGY_REF_CSV"]
+CLDR_TERRITORIES_JSON = _mode_values["CLDR_TERRITORIES_JSON"]
 PARSED_DIR = _mode_values["PARSED_DIR"]
 WIKI_FAUNA_RAW_CSV = _mode_values["WIKI_FAUNA_RAW_CSV"]
 WIKI_TAXONOMY_TREE_CSV = _mode_values["WIKI_TAXONOMY_TREE_CSV"]
 TABLES_DIR = _mode_values["TABLES_DIR"]
 WIKI_FAUNA_SYNCED_CSV = _mode_values["WIKI_FAUNA_SYNCED_CSV"]
 PBDB_FAUNA_JSON = _mode_values["PBDB_FAUNA_JSON"]
+PBDB_FORMATIONS_JSON = _mode_values["PBDB_FORMATIONS_JSON"]
+FORMATIONS_JSON = _mode_values["FORMATIONS_JSON"]
 SNAPSHOTS_DIR = _mode_values["SNAPSHOTS_DIR"]
 MASTER_CATALOG = _mode_values["MASTER_CATALOG"]
 DELETED_REGISTRY = _mode_values["DELETED_REGISTRY"]
@@ -198,21 +237,24 @@ MIGRATIONS_FILE = _mode_values["MIGRATIONS_FILE"]
 
 # ========================================================================
 # Мастер-каталог: порядок полей и атомарная запись
-# На запись — четыре логические строки:
+# На запись — пять логических строк:
 #   1) identity (asset_id / genus / species)
-#   2) research-поля
-#   3) производство (статус, этап, авторы этапов, публикация, архив)
-#   4) хэши (asset_hash / preview_hash)
+#   2) Wikipedia-поля вида
+#   3) PBDB-поля вида
+#   4) производство (статус, этап, авторы этапов, публикация, архив)
+#   5) хэши (asset_hash / preview_hash)
+# Находки (occurrences) в каталог не входят: они собираются в build_db.py
+# из research-слоя (pbdb_fauna.json) и справочника formations.json.
 # ========================================================================
 
 CATALOG_IDENTITY_FIELDS = ["asset_id", "genus", "species"]
 
-CATALOG_RESEARCH_FIELDS = [
-    "taxon_status", "pbdb_taxon_status", "type_specimen", "is_type", "is_extant", "clade",
-    "geo_stage", "age_ma", "author", "year", "source_genus",
+CATALOG_WIKI_FIELDS = [
+    "taxon_status", "is_type", "is_extant", "clade",
+    "geo_stage", "age_max", "age_min", "author", "year",
 ]
 
-CATALOG_OCCURRENCES_FIELD = "occurrences"
+CATALOG_PBDB_FIELDS = ["pbdb_taxon_status", "type_specimen"]
 
 CATALOG_PRODUCTION_FIELDS = [
     "m_status", "stage", "claimed_by",
@@ -222,20 +264,22 @@ CATALOG_PRODUCTION_FIELDS = [
 
 CATALOG_HASH_FIELDS = ["asset_hash", "preview_hash"]
 
+CATALOG_EXCLUDED_FIELDS = {"occurrences", "source_genus"}
+
 
 def order_catalog_entry(entry):
-    """Возвращает запись: identity → research → occurrences → production → hashes → extras."""
+    """Возвращает запись: identity → Wikipedia → PBDB → production → hashes → extras."""
     ordered = {}
     all_fields = (
-        CATALOG_IDENTITY_FIELDS + CATALOG_RESEARCH_FIELDS
-        + [CATALOG_OCCURRENCES_FIELD]
+        CATALOG_IDENTITY_FIELDS + CATALOG_WIKI_FIELDS
+        + CATALOG_PBDB_FIELDS
         + CATALOG_PRODUCTION_FIELDS + CATALOG_HASH_FIELDS
     )
     for key in all_fields:
         if key in entry:
             ordered[key] = entry[key]
     for key, val in entry.items():
-        if key not in ordered:
+        if key not in ordered and key not in CATALOG_EXCLUDED_FIELDS:
             ordered[key] = val
     return ordered
 
@@ -247,19 +291,8 @@ def _catalog_kv_line(obj):
     )
 
 
-def _catalog_occurrence_json(occurrence):
-    ordered = {}
-    for field in PBDB_OCCURRENCE_FIELDS:
-        if field in occurrence:
-            ordered[field] = occurrence[field]
-    for field, value in occurrence.items():
-        if field not in ordered:
-            ordered[field] = value
-    return json.dumps(ordered, ensure_ascii=False)
-
-
 def write_catalog(path, catalog):
-    """Атомарно пишет каталог: identity, research, occurrences, production, hashes."""
+    """Атомарно пишет каталог: identity, Wikipedia, PBDB, production, hashes."""
     entries = [order_catalog_entry(entry) for entry in catalog if isinstance(entry, dict)]
     entries.sort(key=lambda e: (bool(e.get("is_archived", False)), str(e.get("asset_id", "")).lower()))
     total = len(entries)
@@ -267,46 +300,24 @@ def write_catalog(path, catalog):
     lines = ["["]
     for idx, entry in enumerate(entries):
         identity = {k: entry[k] for k in CATALOG_IDENTITY_FIELDS if k in entry}
-        research = {k: entry[k] for k in CATALOG_RESEARCH_FIELDS if k in entry}
+        wiki = {k: entry[k] for k in CATALOG_WIKI_FIELDS if k in entry}
+        pbdb = {k: entry[k] for k in CATALOG_PBDB_FIELDS if k in entry}
         production = {k: entry[k] for k in CATALOG_PRODUCTION_FIELDS if k in entry}
         hashes = {k: entry[k] for k in CATALOG_HASH_FIELDS if k in entry}
         extras = {
             k: v for k, v in entry.items()
-            if k not in identity and k not in research
-            and k != CATALOG_OCCURRENCES_FIELD
+            if k not in identity and k not in wiki and k not in pbdb
+            and k not in CATALOG_EXCLUDED_FIELDS
             and k not in production and k not in hashes
         }
         if extras:
             production.update(extras)
 
         blocks = []
-        identity_line = _catalog_kv_line(identity)
-        if identity_line:
-            blocks.append([f"        {identity_line}"])
-        research_line = _catalog_kv_line(research)
-        if research_line:
-            blocks.append([f"        {research_line}"])
-        if CATALOG_OCCURRENCES_FIELD in entry:
-            occurrences = entry.get(CATALOG_OCCURRENCES_FIELD)
-            valid_occurrences = (
-                [occ for occ in occurrences if isinstance(occ, dict)]
-                if isinstance(occurrences, list) else []
-            )
-            if valid_occurrences:
-                occ_lines = [f"        {json.dumps(CATALOG_OCCURRENCES_FIELD, ensure_ascii=False)}: ["]
-                for occ_idx, occurrence in enumerate(valid_occurrences):
-                    comma = "," if occ_idx < len(valid_occurrences) - 1 else ""
-                    occ_lines.append(f"            {_catalog_occurrence_json(occurrence)}{comma}")
-                occ_lines.append("        ]")
-                blocks.append(occ_lines)
-            else:
-                blocks.append([f"        {json.dumps(CATALOG_OCCURRENCES_FIELD, ensure_ascii=False)}: []"])
-        production_line = _catalog_kv_line(production)
-        if production_line:
-            blocks.append([f"        {production_line}"])
-        hashes_line = _catalog_kv_line(hashes)
-        if hashes_line:
-            blocks.append([f"        {hashes_line}"])
+        for group in (identity, wiki, pbdb, production, hashes):
+            line = _catalog_kv_line(group)
+            if line:
+                blocks.append([f"        {line}"])
 
         lines.append("    {")
         for block_idx, block in enumerate(blocks):

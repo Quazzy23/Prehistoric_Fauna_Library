@@ -236,7 +236,7 @@ def run_final_audit():
 
     if not os.path.exists(WIKI_FAUNA_CSV):
         err = f"Synced Wikipedia fauna CSV not found: {WIKI_FAUNA_CSV}"
-        logger.error(err); print(f"[ERROR] {err}"); return
+        logger.error(err); print(f"[ERROR] {err}"); return False
 
     # [2] ОПРЕДЕЛЕНИЕ ИСТОЧНИКОВ
     if config.USE_CUSTOM_LIST:
@@ -312,8 +312,8 @@ def run_final_audit():
         page = row['source_genus']
         
         # --- Б) ОБРАБОТКА ВИДА (SPECIES) ---
-        # Все научные поля вида: status, is_type, is_extant, clade, stage, age,
-        # author, year.
+        # Все научные поля вида: status, is_type, is_extant, clade, stage,
+        # age_max, age_min, author, year.
         species_info_list = [
             row[c] for c in cols
             if c not in sys_cols
@@ -367,7 +367,7 @@ def run_final_audit():
             pbdb_key = f"PBDB:{g}:{s}"
             pbdb_record = pbdb_index.get(full_name.lower())
             if pbdb_record is None:
-                logger.warning(f"{full_name}: PBDB record missing; treated as not_found")
+                logger.error(f"{full_name}: PBDB record missing; treated as not_found")
             pbdb_fact = normalize_pbdb_record(pbdb_record)
             current_facts[pbdb_key] = pbdb_fact
             seen_pbdb_keys.add(pbdb_key)
@@ -498,15 +498,17 @@ def run_final_audit():
         )
     logger.info("=== FINAL AUDIT REPORT ===")
     final_report_structure = [
-        ('NEW DATA FOUND', report['NEW']),
-        ('UPDATED SCIENTIFIC DATA', report['UPDATED']),
-        ('LOST DATA (MISSING IN SOURCE)', report['LOST']),
-        ('RESURRECTED DATA', report['RESURRECTED']),
-        ('MIGRATED SPECIES', report['MIGRATED'])
+        ('NEW DATA FOUND', report['NEW'], logging.WARNING),
+        ('UPDATED SCIENTIFIC DATA', report['UPDATED'], logging.WARNING),
+        ('LOST DATA (MISSING IN SOURCE)', report['LOST'], logging.WARNING),
+        ('RESURRECTED DATA', report['RESURRECTED'], logging.WARNING),
+        ('MIGRATED SPECIES', report['MIGRATED'], logging.WARNING)
     ]
-    for idx, (title, items) in enumerate(final_report_structure, 1):
-        logger.info(f"[{idx}] {title} ({len(items)})")
-        for item in items: logger.info(item)
+    for idx, (title, items, level) in enumerate(final_report_structure, 1):
+        use_level = level if items else logging.INFO
+        logger.log(use_level, f"[{idx}] {title} ({len(items)})")
+        for item in items:
+            logger.log(use_level, item)
 
     # [9] ЗАВЕРШЕНИЕ В КОНСОЛИ
     if config.BRIEF_CONSOLE:
@@ -531,6 +533,8 @@ def run_final_audit():
         print("Script ended: AUDIT_TOOL")
 
     logger.info("--- SCRIPT END: AUDIT_TOOL ---")
+    return True
 
 if __name__ == "__main__":
-    run_final_audit()
+    if not run_final_audit():
+        sys.exit(1)

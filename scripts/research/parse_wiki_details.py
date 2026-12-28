@@ -61,16 +61,21 @@ MISSING_VAL = "-"
 MAX_API_ATTEMPTS = 6
 WIKI_UNAVAILABLE_AFTER = 5
 MIN_API_INTERVAL = 0.1
+TAXONOMY_MIN_INTERVAL = 0.25
+MAX_API_INTERVAL = 0.3
 PAGE_BATCH_SIZE = 50
 PREFETCH_WORKERS = min(8, MAX_WORKERS) if USE_PARALLEL and MAX_WORKERS > 1 else 1
 TAXONOMY_PREFIX = "Template:Taxonomy/"
-TAXOBOX_TEMPLATES = ("Automatic taxobox", "Speciesbox")
+TAXOBOX_TEMPLATES = ("Automatic taxobox", "Speciesbox", "Species box")
 RANGE_TEMPLATES = {"fossil range", "fossilrange", "geological range", "period fossil range"}
 LIST_TEMPLATES = {"collapsible list", "species list", "plainlist", "ubl", "unbulleted list", "hlist"}
 DROP_TEMPLATES = {"efn", "refn", "notelist", "citation needed", "cn", "r", "ref", "sfn", "sfnp", "harv", "harvnb", "harvp"}
 
 total_bytes_downloaded = 0
 last_api_request = 0.0
+api_interval = MIN_API_INTERVAL
+successes_since_limit = 0
+rate_limit_events = 0
 api_lock = threading.Lock()
 site_state_lock = threading.Lock()
 site_failure_count = 0
@@ -245,11 +250,12 @@ def parse_template_args(parts):
 
 
 def extract_taxobox(wikitext):
-    """Находит и вырезает {{Automatic taxobox ...}} или {{Speciesbox ...}}."""
+    """Находит и вырезает {{Automatic taxobox ...}}, {{Speciesbox ...}} или {{Species box ...}}."""
     cleaned = strip_noise(wikitext)
     matches = []
     for name in TAXOBOX_TEMPLATES:
-        m = re.search(r"\{\{\s*" + re.escape(name) + r"\s*(?=\||\}\})", cleaned, re.I)
+        name_pattern = r"[\s_]+".join(re.escape(part) for part in name.split())
+        m = re.search(r"\{\{\s*" + name_pattern + r"\s*(?=\||\}\})", cleaned, re.I)
         if m:
             matches.append((m.start(), name))
     if not matches:
@@ -641,7 +647,7 @@ class TemporalRangeExtractor:
         return text_part.strip(' ,()~-–—')
 
     def extract(self, wikitext):
-        """Извлекает age_ma и stage из викитекста поля fossil_range."""
+        """Извлекает age и stage из викитекста поля fossil_range."""
         if not wikitext:
             return MISSING_VAL, MISSING_VAL
 
@@ -950,7 +956,7 @@ class TaxonomyEngine:
         if lineage is None:
             lineage, taxo_url = self.fetch_lineage(genus, session)
         if lineage is None:
-            logging.info(f"{genus}: ERROR (Could not fetch tree from {taxo_url})")
+            logging.error(f"{genus}: ERROR (Could not fetch tree from {taxo_url})")
             with data_lock:
                 reports['taxonomy_errors'].append(f"{genus}: could not fetch tree")
             return clade
@@ -1026,6 +1032,33 @@ def title_from_url(page_url, fallback):
     return fallback
 
 
+def _register_rate_limit(attempt, response=None):
+    global last_api_request, api_interval, successes_since_limit, rate_limit_events
+    wait = None
+    if response is not None:
+        retry_after = response.headers.get("Retry-After")
+        if retry_after and str(retry_after).strip().isdigit():
+            wait = max(1, min(int(retry_after), 10))
+    if wait is None:
+        wait = min(5, attempt)
+    with api_lock:
+        now = time.monotonic()
+        api_interval = min(MAX_API_INTERVAL, max(api_interval, MIN_API_INTERVAL) + 0.05)
+        last_api_request = max(last_api_request, now + wait)
+        successes_since_limit = 0
+        rate_limit_events += 1
+    return wait
+
+
+def _register_success():
+    global api_interval, successes_since_limit
+    with api_lock:
+        successes_since_limit += 1
+        if successes_since_limit >= 20 and api_interval > MIN_API_INTERVAL:
+            api_interval = max(MIN_API_INTERVAL, api_interval - 0.01)
+            successes_since_limit = 0
+
+
 def api_get(session, params, context=None):
     global last_api_request, total_bytes_downloaded
     request_params = dict(params)
@@ -1038,7 +1071,9 @@ def api_get(session, params, context=None):
         _check_wiki_available()
         try:
             with api_lock:
-                wait = MIN_API_INTERVAL - (time.monotonic() - last_api_request)
+                min_interval = TAXONOMY_MIN_INTERVAL if label.startswith("taxonomy") else MIN_API_INTERVAL
+                interval = max(min_interval, api_interval)
+                wait = interval - (time.monotonic() - last_api_request)
                 if wait > 0:
                     time.sleep(wait)
                 last_api_request = time.monotonic()
@@ -1048,15 +1083,12 @@ def api_get(session, params, context=None):
 
             if response.status_code == 429:
                 _mark_wiki_reachable()
-                wait = 15
-                retry_after = response.headers.get("Retry-After")
-                if retry_after and str(retry_after).strip().isdigit():
-                    wait = max(5, min(int(retry_after), 60))
-                else:
-                    wait = min(60, 5 * attempt)
+                wait = _register_rate_limit(attempt, response)
                 last_reason = "HTTP 429 (rate limited)"
-                logging.warning(f"{label}: HTTP 429 (attempt {attempt}/{MAX_API_ATTEMPTS}), waiting {wait}s")
-                time.sleep(wait)
+                logging.warning(
+                    f"{label}: HTTP 429 (attempt {attempt}/{MAX_API_ATTEMPTS}), "
+                    f"backing off {wait}s"
+                )
                 continue
             if response.status_code >= 500:
                 last_reason = f"HTTP {response.status_code}"
@@ -1079,6 +1111,7 @@ def api_get(session, params, context=None):
                 _mark_wiki_failure(label, last_reason)
                 return None, last_reason
             _mark_wiki_reachable()
+            _register_success()
             return data, None
         except WikiUnavailableError:
             raise
@@ -1108,10 +1141,10 @@ def fetch_templates_wikitexts(session, titles, context="taxonomy"):
             "redirects": "1",
         }, context=context)
         if error or not data:
-            logging.warning(f"{context}: failed to fetch taxonomy templates: {error}")
+            logging.error(f"{context}: failed to fetch taxonomy templates: {error}")
             continue
         if "error" in data:
-            logging.warning(f"{context}: API error fetching taxonomy templates: {data['error'].get('info', data['error'])}")
+            logging.error(f"{context}: API error fetching taxonomy templates: {data['error'].get('info', data['error'])}")
             continue
         for page in data.get("query", {}).get("pages", []):
             if page.get("missing"):
@@ -1138,21 +1171,21 @@ def fetch_page_by_url(taxon_name, page_url, session, reports):
         "redirects": "1",
     }, context=taxon_name)
     if error or not data:
-        logging.warning(f"{taxon_name}: ERROR ({error} at {page_url})")
+        logging.error(f"{taxon_name}: ERROR ({error} at {page_url})")
         with data_lock:
             reports['fetch_errors'].append({"taxon": taxon_name, "url": page_url, "reason": error or "unknown"})
         return None, None
     if "error" in data:
         api_error = data["error"]
         reason = f"API error {api_error.get('code', 'unknown')}: {api_error.get('info', '')}".strip()
-        logging.warning(f"{taxon_name}: ERROR ({reason} at {page_url})")
+        logging.error(f"{taxon_name}: ERROR ({reason} at {page_url})")
         with data_lock:
             reports['fetch_errors'].append({"taxon": taxon_name, "url": page_url, "reason": reason})
         return None, None
     parsed = data.get("parse") or {}
     wikitext = parsed.get("wikitext")
     if not isinstance(wikitext, str):
-        logging.warning(f"{taxon_name}: ERROR (No infobox found at {page_url})")
+        logging.error(f"{taxon_name}: ERROR (No infobox found at {page_url})")
         with data_lock:
             reports['no_infobox'].append(f"{taxon_name}: No infobox found")
         return None, None
@@ -1547,10 +1580,12 @@ class SpeciesDetailsExtractor:
                     os.makedirs(os.path.dirname(self.migrations_file), exist_ok=True)
                     with open(self.migrations_file, 'w', encoding='utf-8') as f:
                         json.dump(m_data, f, indent=2, ensure_ascii=False)
-                    with data_lock:
-                        reports['hist_notes'].append(f"{old_full} -> {target_full}")
                 except Exception as e:
                     logging.error(f"Failed to write migration file: {e}")
+            with data_lock:
+                note = f"{old_full} -> {target_full}"
+                if note not in reports['hist_notes']:
+                    reports['hist_notes'].append(note)
 
     def finalize_migrations(self, pending, true_genus, clade, age, stage,
                             seen_species, all_results, audit_buffer, reports):
@@ -1569,7 +1604,12 @@ class SpeciesDetailsExtractor:
             info["species"] = new_species
 
             if new_species in seen_species:
-                self.add_species_to_results(all_results, info, clade, age, stage, true_genus)
+                result = self.add_species_to_results(all_results, info, clade, age, stage, true_genus)
+                if result == "upgraded":
+                    with data_lock:
+                        note = f"{true_genus} {new_species}: metadata merged from type-species basionym"
+                        if note not in reports['upgrades']:
+                            reports['upgrades'].append(note)
                 for audit_entry in audit_buffer:
                     if not isinstance(audit_entry, dict) or audit_entry.get('type') != 'MAIN':
                         continue
@@ -1701,7 +1741,7 @@ class SpeciesDetailsExtractor:
                         has_extinct_marker=item.get("has_extinct", False)
                     )
                     pending_migrations.append({"candidate": candidate, "info": basionym_info})
-                    logging.info(
+                    logging.warning(
                         f"{true_genus}: [MIGRATION] type-species basionym "
                         f"'{candidate['old_full']}' deferred to resolved combination"
                     )
@@ -1717,10 +1757,19 @@ class SpeciesDetailsExtractor:
 
             s_low = info['species'].lower()
             if s_low in seen_species:
+                with data_lock:
+                    note = f"{true_genus} {s_low}: duplicate species entry ignored"
+                    if note not in reports['duplicates']:
+                        reports['duplicates'].append(note)
                 continue
             seen_species.add(s_low)
 
-            self.add_species_to_results(all_results, info, clade, age, stage, true_genus)
+            result = self.add_species_to_results(all_results, info, clade, age, stage, true_genus)
+            if result == "upgraded":
+                with data_lock:
+                    note = f"{true_genus} {s_low}: duplicate species metadata merged"
+                    if note not in reports['upgrades']:
+                        reports['upgrades'].append(note)
             audit_buffer.append({
                 'type': 'MAIN',
                 'genus': info['genus'],
@@ -1871,7 +1920,7 @@ def process_single_taxon(taxon_name, page_url, initial_status, session, all_resu
 
     taxobox_name, taxobox_wikitext = extract_taxobox(wikitext)
     if not taxobox_wikitext:
-        logging.warning(f"{taxon_name}: ERROR (No infobox found at {page_url})")
+        logging.error(f"{taxon_name}: ERROR (No infobox found at {page_url})")
         with data_lock:
             reports['no_infobox'].append(f"{taxon_name}: No infobox found")
         return
@@ -1885,7 +1934,7 @@ def process_single_taxon(taxon_name, page_url, initial_status, session, all_resu
     extinct = taxonomy_engine.is_genus_extinct(taxonomy_genus)
 
     if lineage is None:
-        logging.info(f"{display_genus}: ERROR (Could not fetch tree from {taxo_ref})")
+        logging.error(f"{display_genus}: ERROR (Could not fetch tree from {taxo_ref})")
         with data_lock:
             reports['taxonomy_errors'].append(f"{display_genus}: could not fetch tree")
         clade = MISSING_VAL
@@ -1943,7 +1992,12 @@ def process_single_taxon(taxon_name, page_url, initial_status, session, all_resu
             "is_type": is_type,
             "is_extant": extinct_status
         }
-        species_extractor.add_species_to_results(all_results, info, clade, age, stage, taxon_name)
+        result = species_extractor.add_species_to_results(all_results, info, clade, age, stage, taxon_name)
+        if result == "upgraded":
+            with data_lock:
+                note = f"{sp_genus} {sp_epithet}: species metadata merged from species page"
+                if note not in reports['upgrades']:
+                    reports['upgrades'].append(note)
         audit_buffer.append({
             'type': 'MAIN',
             'genus': sp_genus,
@@ -2010,7 +2064,7 @@ def start_mass_parsing():
         msg = f"No target pages to process at {src_path}"
         logging.error(msg)
         print(f"[ERROR] {msg}")
-        return
+        return False
 
     logging.info(f"Successfully opened input file: {src_path}")
     logging.info(f"Detected {len(target_pages)} targets in {os.path.basename(src_path)}")
@@ -2018,9 +2072,8 @@ def start_mass_parsing():
     total = len(target_pages)
     all_results = []
     reports = {
-        'hist_notes': [], 'found_as': [], 'redirects': [], 'zero_species': [],
-        'no_infobox': [], 'duplicates': [], 'upgrades': [], 'out_of_class': [],
-        'taxonomy_errors': [], 'fetch_errors': []
+        'hist_notes': [], 'zero_species': [], 'no_infobox': [], 'duplicates': [],
+        'upgrades': [], 'out_of_class': [], 'taxonomy_errors': [], 'fetch_errors': []
     }
 
     session = requests.Session()
@@ -2120,30 +2173,30 @@ def start_mass_parsing():
         if reports['fetch_errors']:
             print(f"[WARNING] Failed to fetch {len(reports['fetch_errors'])} page(s); see log.")
 
-    save_to_csv(all_results, OUTPUT_FILE)
+    saved_ok = save_to_csv(all_results, OUTPUT_FILE)
     taxonomy_engine.export_tree(CLASSIFICATION_FILE)
 
     logging.info("=== WIKI PARSING SUMMARY ===")
     final_sections = [
-        ('SCIENTIFIC MIGRATIONS FOUND', reports['hist_notes']),
-        ('FOUND AS ALIASES', reports['found_as']),
-        ('REDIRECTS / SKIPPED', reports['redirects']),
-        ('OUT OF CLASSIFICATION SCOPE', reports['out_of_class']),
-        ('DATA UPGRADES', reports['upgrades']),
-        ('DUPLICATES IGNORED', reports['duplicates']),
-        ('TAXONOMY FETCH ERRORS', reports['taxonomy_errors']),
-        ('FETCH ERRORS (GAVE UP)', [f"{e['taxon']}: {e['reason']}" for e in reports['fetch_errors']]),
-        ('ZERO SPECIES FOUND', reports['zero_species']),
-        ('NO INFOBOX FOUND', reports['no_infobox'])
+        ('SCIENTIFIC MIGRATIONS FOUND', reports['hist_notes'], logging.WARNING),
+        ('OUT OF CLASSIFICATION SCOPE', reports['out_of_class'], logging.ERROR),
+        ('DATA UPGRADES', reports['upgrades'], logging.INFO),
+        ('DUPLICATES IGNORED', reports['duplicates'], logging.WARNING),
+        ('TAXONOMY FETCH ERRORS', reports['taxonomy_errors'], logging.ERROR),
+        ('FETCH ERRORS (GAVE UP)', [f"{e['taxon']}: {e['reason']}" for e in reports['fetch_errors']], logging.ERROR),
+        ('ZERO SPECIES FOUND', reports['zero_species'], logging.ERROR),
+        ('NO INFOBOX FOUND', reports['no_infobox'], logging.ERROR)
     ]
-    for idx, (title, items) in enumerate(final_sections, 1):
-        logging.info(f"[{idx}] {title} ({len(items)})")
+    for idx, (title, items, level) in enumerate(final_sections, 1):
+        use_level = level if items else logging.INFO
+        logging.log(use_level, f"[{idx}] {title} ({len(items)})")
         for item in items:
-            logging.info(item)
+            logging.log(use_level, item)
 
     if not config.BRIEF_CONSOLE:
         print("Script ended: PARSE_WIKI_DETAILS")
     logging.info("--- SCRIPT END: PARSE_WIKI_DETAILS ---")
+    return saved_ok
 
 
 def save_to_csv(all_results, filename):
@@ -2159,13 +2212,17 @@ def save_to_csv(all_results, filename):
         logging.info(f"Raw Wikipedia fauna saved to: {os.path.abspath(filename)}")
         if not config.BRIEF_CONSOLE:
             print(f"Raw Wikipedia fauna saved to: {os.path.abspath(filename)}")
+        return True
     except Exception as e:
         logging.error(f"Could not save to CSV: {e}")
+        return False
 
 
 if __name__ == "__main__":
     try:
-        start_mass_parsing()
+        ok = start_mass_parsing()
+        if not ok:
+            sys.exit(1)
     except WikiUnavailableError as e:
         logging.error(str(e))
         print(f"\n[ERROR] {e}", flush=True)

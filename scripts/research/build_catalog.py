@@ -51,28 +51,21 @@ def to_float_or_none(val):
         return None
 
 
-def normalize_occurrence(occ):
-    if not isinstance(occ, dict):
-        return None
-    result = {}
-    for field in internal_config.PBDB_OCCURRENCE_FIELDS:
-        value = occ.get(field)
-        if field in ("lat", "lng", "paleolat", "paleolng"):
-            result[field] = to_float_or_none(value)
-        else:
-            result[field] = clean(value)
-    return result
-
-
-def normalize_occurrences(value):
-    if not isinstance(value, list):
-        return []
-    result = []
-    for occ in value:
-        normalized = normalize_occurrence(occ)
-        if normalized is not None:
-            result.append(normalized)
-    return result
+def parse_age_range_text(val):
+    if val is None:
+        return None, None
+    text = str(val).strip()
+    if not text or text == "-":
+        return None, None
+    text = re.sub(r'[~≈?]', ' ', text.replace(',', ' '))
+    numbers = re.findall(r'\d+(?:\.\d+)?', text)
+    if not numbers:
+        return None, None
+    first = round(float(numbers[0]), 4)
+    if len(numbers) == 1:
+        return first, first
+    second = round(float(numbers[1]), 4)
+    return max(first, second), min(first, second)
 
 
 def make_default_entry(genus, species):
@@ -80,6 +73,19 @@ def make_default_entry(genus, species):
         "asset_id": f"{genus}_{species}",
         "genus": genus,
         "species": species,
+        # Wikipedia
+        "taxon_status": "",
+        "is_type": False,
+        "is_extant": "",
+        "clade": "",
+        "geo_stage": "",
+        "age_max": None,
+        "age_min": None,
+        "author": "",
+        "year": None,
+        # PBDB
+        "pbdb_taxon_status": "",
+        "type_specimen": "",
         # production
         "m_status": "free",
         "stage": "skeletal",
@@ -89,22 +95,10 @@ def make_default_entry(genus, species):
         "texture_by": "",
         "rig_by": "",
         "is_published": False,
+        "is_archived": False,
+        # hashes
         "asset_hash": "",
         "preview_hash": "",
-        "is_archived": False,
-        # research
-        "taxon_status": "",
-        "pbdb_taxon_status": "",
-        "type_specimen": "",
-        "is_type": False,
-        "is_extant": "",
-        "clade": "",
-        "geo_stage": "",
-        "age_ma": "",
-        "author": "",
-        "year": None,
-        "source_genus": "",
-        "occurrences": [],
     }
 
 
@@ -121,6 +115,11 @@ def normalize_entry(entry, genus, species):
     else:
         entry["asset_id"] = f"{genus}_{species}"
 
+    if "age_max" not in entry and "age_min" not in entry:
+        legacy_age = entry.get("age_ma") or entry.get("age")
+        if legacy_age not in (None, ""):
+            entry["age_max"], entry["age_min"] = parse_age_range_text(legacy_age)
+
     for key, default_val in defaults.items():
         if key not in entry or entry[key] is None:
             if key != "year":
@@ -129,16 +128,16 @@ def normalize_entry(entry, genus, species):
             entry[key] = default_val
 
     for obsolete_key in (
-        "wiki_age",
+        "wiki_age", "age_ma", "pbdb_age_ma",
         "base_specimen", "scale_specimen", "length", "volume", "mass",
         "holotype", "paratype", "neotype", "lectotype", "syntype",
         "horizon", "paleofile_age", "locality",
+        "occurrences", "source_genus",
     ):
         entry.pop(obsolete_key, None)
 
     entry["pbdb_taxon_status"] = clean(entry.get("pbdb_taxon_status"))
     entry["type_specimen"] = clean(entry.get("type_specimen"))
-    entry["occurrences"] = normalize_occurrences(entry.get("occurrences"))
 
     if "year" not in entry:
         entry["year"] = None
@@ -200,25 +199,31 @@ def apply_research_fields(entry, row):
     entry["is_extant"] = clean(row.get("is_extant"))
     entry["clade"] = clean(row.get("clade"))
     entry["geo_stage"] = clean(row.get("stage"))
-    entry["age_ma"] = clean(row.get("age"))
+    entry["age_max"] = to_float_or_none(row.get("age_max"))
+    entry["age_min"] = to_float_or_none(row.get("age_min"))
+    if entry["age_max"] is None and entry["age_min"] is None:
+        legacy_age = row.get("age_ma") or row.get("age")
+        entry["age_max"], entry["age_min"] = parse_age_range_text(legacy_age)
+    if (
+        entry["age_max"] is not None
+        and entry["age_min"] is not None
+        and entry["age_max"] < entry["age_min"]
+    ):
+        entry["age_max"], entry["age_min"] = entry["age_min"], entry["age_max"]
     entry["author"] = clean(row.get("author"))
 
     y = re.search(r"\d{4}", str(row.get("year") or ""))
     entry["year"] = int(y.group(0)) if y else None
-
-    entry["source_genus"] = clean(row.get("source_genus"))
 
 
 def apply_pbdb_fields(entry, pbdb_entry):
     if not isinstance(pbdb_entry, dict):
         entry["pbdb_taxon_status"] = "not_found"
         entry["type_specimen"] = ""
-        entry["occurrences"] = []
         return
 
     entry["pbdb_taxon_status"] = clean(pbdb_entry.get("pbdb_taxon_status")) or "not_found"
     entry["type_specimen"] = clean(pbdb_entry.get("type_specimen"))
-    entry["occurrences"] = normalize_occurrences(pbdb_entry.get("occurrences"))
 
 
 def build_catalog():
@@ -375,7 +380,7 @@ def build_catalog():
     except Exception as e:
         msg = f"Failed to save catalog JSON: {e}"
         logger.error(msg)
-        print(f"\n[ERROR] {msg}")
+        print(f"[ERROR] {msg}")
         return False
 
     summary = (
@@ -384,11 +389,17 @@ def build_catalog():
     )
 
     logger.info("=== FINAL CATALOG REPORT ===")
-    logger.info(f"[1] NEW ({stats['new']})")
-    logger.info(f"[2] MIGRATED ({stats['migrated']})")
-    logger.info(f"[3] RESURRECTED ({stats['resurrected']})")
-    logger.info(f"[4] ARCHIVED ({stats['archived']})")
-    logger.info(f"[5] KEPT ({stats['kept']})")
+    report_sections = [
+        ('NEW', stats['new'], logging.INFO),
+        ('MIGRATED', stats['migrated'], logging.WARNING),
+        ('RESURRECTED', stats['resurrected'], logging.WARNING),
+        ('ARCHIVED', stats['archived'], logging.WARNING),
+        ('KEPT', stats['kept'], logging.INFO),
+        ('SKIPPED', stats['skipped'], logging.WARNING),
+    ]
+    for idx, (title, count, level) in enumerate(report_sections, 1):
+        use_level = level if count else logging.INFO
+        logger.log(use_level, f"[{idx}] {title} ({count})")
     logger.info(f"Active total: {stats['total']}")
     logger.info(f"Catalog build completed. {summary}")
     logger.info(f"Catalog saved to: {os.path.abspath(CATALOG_PATH)}")

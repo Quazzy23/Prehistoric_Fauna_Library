@@ -38,12 +38,14 @@ SCRIPTS_DIR = os.path.join(BASE_DIR, "research")
 PIPELINE = [
     "fetch_taxa_list.py",          # 1. Список целевых страниц Wikipedia -> sources/wiki_target_pages.csv
     "fetch_geochronology.py",      # 2. Шкала ICS -> sources/geochronology_ref.csv
-    "parse_wiki_details.py",       # 3. Виды и таксономия Wikipedia -> parsed/wiki_fauna_raw.csv, parsed/wiki_taxonomy_tree.csv
-    "sync_geostages.py",           # 4. Синхронизация ярусов -> tables/wiki_fauna_synced.csv
-    "parse_pbdb.py",               # 5. PBDB -> tables/pbdb_fauna.json
-    "audit_tool.py",               # 6. Аудит Wikipedia и PBDB (статус и типовой образец)
-    "build_catalog.py",            # 7. Мастер-каталог из research-данных
-    "build_db.py"                  # 8. SQL-проекция из каталога
+    "fetch_cldr_territories.py",   # 3. Страны CLDR -> sources/cldr_territories_en.json
+    "parse_wiki_details.py",       # 4. Виды и таксономия Wikipedia -> parsed/wiki_fauna_raw.csv, parsed/wiki_taxonomy_tree.csv
+    "sync_geostages.py",           # 5. Синхронизация ярусов -> tables/wiki_fauna_synced.csv
+    "parse_pbdb.py",               # 6. PBDB -> tables/pbdb_fauna.json, tables/pbdb_formations.json
+    "parse_wiki_formations.py",    # 7. Уточнение дат формаций -> tables/formations.json
+    "audit_tool.py",               # 8. Аудит Wikipedia и PBDB (статус и типовой образец)
+    "build_catalog.py",            # 9. Мастер-каталог из research-данных
+    "build_db.py"                  # 10. SQL-проекция из каталога
 ]
 
 def run_script(script_name):
@@ -92,13 +94,20 @@ def main():
 
     # Итоговое время
     duration = datetime.now() - start_time
-    
+    summary = (
+        f"Pipeline execution finished. Duration: {duration}. "
+        f"Scripts successful: {success_count}/{len(PIPELINE)}"
+    )
+
+    if not config.BRIEF_CONSOLE:
+        print("Pipeline completed.")
     print("Script ended: PIPELINE_RESEARCH")
-    
+
     # Финальные логи
-    summary = f"Pipeline execution finished. Duration: {duration}. Scripts successful: {success_count}/{len(PIPELINE)}"
     logging.info(summary)
     logging.info("--- SCRIPT END: PIPELINE_RESEARCH ---")
+    if success_count != len(PIPELINE):
+        sys.exit(1)
 
 if __name__ == "__main__":
     main()

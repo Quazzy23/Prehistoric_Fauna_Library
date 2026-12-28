@@ -66,16 +66,28 @@ PFL — научный ETL-пайплайн и DAM-система для 3D-ре
 Шаги пайплайна:
    1. fetch_taxa_list.py     — sources/wiki_target_pages.csv
    2. fetch_geochronology.py — sources/geochronology_ref.csv
-   3. parse_wiki_details.py  — parsed/wiki_fauna_raw.csv,
+   3. fetch_cldr_territories.py — sources/cldr_territories_en.json
+   4. parse_wiki_details.py  — parsed/wiki_fauna_raw.csv,
                                parsed/wiki_taxonomy_tree.csv
-   4. sync_geostages.py      — tables/wiki_fauna_synced.csv
-   5. parse_pbdb.py          — tables/pbdb_fauna.json (статус, тип, находки PBDB);
-                               полный лог по видам и находкам — parse_pbdb.log
-   6. audit_tool.py          — project_history.txt, deleted_registry.json;
+   5. sync_geostages.py      — tables/wiki_fauna_synced.csv (ярусы; возраст
+                               в числовых age_max/age_min, пустые даты —
+                               границами stage)
+   6. parse_pbdb.py          — tables/pbdb_fauna.json (статус, тип, находки PBDB;
+                               pbdb_age_ma остаётся только в сыром JSON;
+                               некорректные formation очищаются до пустой строки),
+                               tables/pbdb_formations.json (валидные формации:
+                               max_ma, min_ma, cc); полный лог — parse_pbdb.log
+   7. parse_wiki_formations.py — tables/formations.json (даты формаций:
+                               max_ma, min_ma, cc, source = wiki/geo/pbdb);
+                               лог — parse_wiki_formations.log
+   8. audit_tool.py          — project_history.txt, deleted_registry.json;
                                сравнение Wikipedia + PBDB (статус, тип)
-   7. build_catalog.py       — catalog/<mode>.json (мастер-каталог)
-   8. build_db.py            — database/prehistoric_library.sqlite,
-                               database/sql/queries.sql
+   9. build_catalog.py       — catalog/<mode>.json (мастер-каталог: карточка
+                               вида без находок)
+  10. build_db.py            — database/prehistoric_library.sqlite,
+                               database/sql/queries.sql (находки из pbdb_fauna.json;
+                               статусы valid/dubious по formations.json:
+                               пересечение, допуск 2,5 млн лет или общий ярус)
 
 РЕЗУЛЬТАТ:
    - catalog/<mode>.json                 — мастер-каталог (истина по видам)
@@ -84,7 +96,8 @@ PFL — научный ETL-пайплайн и DAM-система для 3D-ре
    - research_data/<mode>/tables/        — синхронизированные research-таблицы
                                            и pbdb_fauna.json
    - database/prehistoric_library.sqlite — производная SQL-проекция
-     (таблицы видов, occurrences, таксономии и геохронологии)
+     (таблицы группы <mode>_species, <mode>_taxonomy, <mode>_occurrences
+     и общие для всех групп formations, geological_time)
 
 ------------------------------------------------------------------------
 ЗАПУСК PFL (DAM)

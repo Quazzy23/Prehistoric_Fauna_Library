@@ -59,6 +59,123 @@ def get_geological_stages():
         except: continue
     return stages
 
+def format_age_bound(value):
+    rounded = round(float(value), 4)
+    if rounded.is_integer():
+        return str(int(rounded))
+    return f"{rounded:.4f}".rstrip("0").rstrip(".")
+
+
+def format_age_range(older, younger):
+    older_text = format_age_bound(older)
+    younger_text = format_age_bound(younger)
+    if older_text == younger_text:
+        return older_text
+    return f"{older_text}–{younger_text}"
+
+
+def parse_age_bounds(age_value):
+    """Возвращает числовые (age_max, age_min) в Ma без знаков приблизительности."""
+    text = str(age_value or '').strip()
+    if not text or text in (MISSING_VAL, "Unknown"):
+        return None
+
+    text = text.replace(',', ' ')
+    text = re.sub(r'[~≈?]', ' ', text)
+    text = re.sub(
+        r'\b(?:ca\.?|circa|approx\.?|approximately|about)\b',
+        ' ',
+        text,
+        flags=re.IGNORECASE,
+    )
+    numbers = re.findall(r'\d+(?:\.\d+)?', text)
+    if not numbers:
+        return None
+
+    first = round(float(numbers[0]), 4)
+    if len(numbers) == 1:
+        return first, first
+    second = round(float(numbers[1]), 4)
+    return max(first, second), min(first, second)
+
+
+def get_stage_age_units():
+    """Возвращает интервалы для stage, 'Epoch Period' и period из ICS."""
+    if not os.path.exists(GEO_CSV):
+        return {}
+
+    with open(GEO_CSV, 'r', encoding='utf-8-sig') as f:
+        raw_data = list(csv.DictReader(f, delimiter=';'))
+
+    units = {}
+    epoch_ranges = {}
+    period_ranges = {}
+
+    for i, row in enumerate(raw_data):
+        try:
+            older = round(float(row['start_ma'] or 0), 4)
+            younger = round(float(raw_data[i-1]['start_ma']), 4) if i > 0 else 0.0
+        except (TypeError, ValueError):
+            continue
+
+        stage = str(row.get('stage') or '').strip()
+        epoch = str(row.get('epoch') or '').strip()
+        period = str(row.get('period') or '').strip()
+
+        if stage and stage != MISSING_VAL:
+            units.setdefault(stage.casefold(), (older, younger))
+
+        if period and period != MISSING_VAL:
+            bounds = period_ranges.get(period)
+            if bounds is None:
+                period_ranges[period] = [older, younger]
+            else:
+                bounds[0] = max(bounds[0], older)
+                bounds[1] = min(bounds[1], younger)
+
+            if epoch and epoch != MISSING_VAL:
+                epoch_name = f"{epoch} {period}"
+                bounds = epoch_ranges.get(epoch_name)
+                if bounds is None:
+                    epoch_ranges[epoch_name] = [older, younger]
+                else:
+                    bounds[0] = max(bounds[0], older)
+                    bounds[1] = min(bounds[1], younger)
+
+    for name, bounds in epoch_ranges.items():
+        units.setdefault(name.casefold(), (bounds[0], bounds[1]))
+    for name, bounds in period_ranges.items():
+        units.setdefault(name.casefold(), (bounds[0], bounds[1]))
+    return units
+
+
+def resolve_stage_age_bounds(stage_value, units):
+    raw_stage = str(stage_value or '').strip()
+    if not raw_stage or raw_stage in (MISSING_VAL, "Unknown"):
+        return None
+
+    parts = [
+        part.strip()
+        for part in re.split(r'\s*[-–—]\s*', raw_stage)
+        if part.strip()
+    ]
+    if not parts:
+        return None
+
+    bounds = []
+    for part in parts:
+        unit = units.get(part.casefold())
+        if unit is None:
+            return None
+        bounds.append(unit)
+
+    older = max(item[0] for item in bounds)
+    younger = min(item[1] for item in bounds)
+    if older < younger:
+        older, younger = younger, older
+    return older, younger
+
+
 def sync_stages():
     logging.info("--- SCRIPT START: SYNC_GEOSTAGES ---")
     if config.BRIEF_CONSOLE:
@@ -72,6 +189,8 @@ def sync_stages():
         logging.error("No geochronology data loaded")
         return False
 
+    stage_age_units = get_stage_age_units()
+
     if not os.path.exists(SOURCE_CSV):
         msg = f"Raw Wikipedia fauna file not found: {SOURCE_CSV}"
         logging.error(msg)
@@ -82,8 +201,21 @@ def sync_stages():
     with open(SOURCE_CSV, 'r', encoding='utf-8-sig') as f:
         csv_reader = csv.DictReader(f, delimiter=';')
         # [!] Запоминаем заголовки автоматически
-        headers = csv_reader.fieldnames
+        headers = list(csv_reader.fieldnames or [])
         reader = list(csv_reader)
+
+    if "age" not in headers:
+        msg = f"Raw Wikipedia fauna file has no 'age' column: {SOURCE_CSV}"
+        logging.error(msg)
+        print(f"[ERROR] {msg}")
+        return False
+
+    age_header_index = headers.index("age")
+    output_headers = (
+        headers[:age_header_index]
+        + ["age_max", "age_min"]
+        + headers[age_header_index + 1:]
+    )
     
     total = len(reader)
     logging.info(f"Started synchronization for {total} species")
@@ -93,6 +225,7 @@ def sync_stages():
     synced_data = []
     report_fixed = []
     report_ok = []
+    report_filled = []
     report_skipped = []
     report_out_of_bounds = []
 
@@ -102,29 +235,42 @@ def sync_stages():
             sys.stdout.flush()
 
         full_name = f"{row['genus']} {row['species']}"
-        age_str = row['age']
-        current_stage = row['stage']
+        age_raw = row.pop('age', None)
+        age_str = str(age_raw or '').strip()
+        current_stage = str(row.get('stage') or '').strip()
+        age_bounds = parse_age_bounds(age_str)
 
-        # 1. Пропускаем без даты
-        if not age_str or age_str in [MISSING_VAL, "Unknown"]:
-            msg = f"{full_name}: SKIP (No age data)"
+        # 1. Заполняем отсутствующую дату границами stage
+        if age_bounds is None:
+            stage_bounds = resolve_stage_age_bounds(current_stage, stage_age_units)
+            if stage_bounds is not None:
+                older, younger = stage_bounds
+                d_max = round(max(older, younger), 4)
+                d_min = round(min(older, younger), 4)
+                row['age_max'] = format_age_bound(d_max)
+                row['age_min'] = format_age_bound(d_min)
+                filled_age = format_age_range(d_max, d_min)
+                msg = (
+                    f"{full_name}: FILL (No age data) stage '{current_stage}' "
+                    f"-> {filled_age} Ma"
+                )
+                logging.info(msg)
+                report_filled.append(msg)
+                synced_data.append(row)
+                continue
+
+            row['age_max'] = MISSING_VAL
+            row['age_min'] = MISSING_VAL
+            msg = f"{full_name}: SKIP (No age data, stage not resolved: {current_stage})"
             logging.warning(msg)
             report_skipped.append(full_name)
             synced_data.append(row)
             continue
 
-        # 2. Парсим цифры
-        ages = re.findall(r'(\d+\.?\d*)', age_str.replace(',', ''))
-        if not ages:
-            msg = f"{full_name}: SKIP (Parse error in age: {age_str})"
-            logging.warning(msg)
-            report_skipped.append(msg)
-            synced_data.append(row)
-            continue
-
-        d_start = round(float(ages[0]), 4)
-        d_end = round(float(ages[1]), 4) if len(ages) > 1 else d_start
-        d_max, d_min = (max(d_start, d_end), min(d_start, d_end)) if len(ages) > 1 else (d_start, d_start)
+        # 2. Записываем числовые границы без знаков приблизительности
+        d_max, d_min = age_bounds
+        row['age_max'] = format_age_bound(d_max)
+        row['age_min'] = format_age_bound(d_min)
 
         # 3. Поиск пересечений
         matches = []
@@ -199,23 +345,31 @@ def sync_stages():
     # 6. ЗАВЕРШЕНИЕ
     if not config.BRIEF_CONSOLE:
         print()
-        print("Synchronization completed.")
     logging.info("Synchronization completed.")
 
     # Статистика
     logging.info(f"Total species processed: {total}")
     logging.info(f"Stages updated: {len(report_fixed)}")
-    
+    logging.info(f"Ages filled from stage: {len(report_filled)}")
+    if report_skipped:
+        logging.warning(f"Skipped (no age data): {len(report_skipped)}")
+    if report_out_of_bounds:
+        logging.error(f"Errors (OUT OF BOUNDS): {len(report_out_of_bounds)}")
+
     if config.BRIEF_CONSOLE:
-        print(f"{len(report_fixed)} stages synchronized")
+        print(
+            f"{len(report_fixed)} stages synchronized, "
+            f"{len(report_filled)} ages filled"
+        )
     else:
+        print("Synchronization completed.")
         print(f"Total species processed: {total}")
         print(f"Stages updated: {len(report_fixed)}")
-    
-    if len(report_out_of_bounds) > 0:
-        msg_err = f"Errors (OUT OF BOUNDS): {len(report_out_of_bounds)}"
-        print(msg_err)
-        logging.info(msg_err)
+        print(f"Ages filled from stage: {len(report_filled)}")
+        if report_skipped:
+            print(f"Skipped (no age data): {len(report_skipped)}")
+        if report_out_of_bounds:
+            print(f"Errors (OUT OF BOUNDS): {len(report_out_of_bounds)}")
 
     # Сохранение
     saved = False
@@ -224,7 +378,7 @@ def sync_stages():
             os.makedirs(os.path.dirname(SYNCED_CSV), exist_ok=True)
             with open(SYNCED_CSV, 'w', newline='', encoding='utf-8-sig') as f:
                 # Используем захваченные заголовки (headers)
-                writer = csv.DictWriter(f, fieldnames=headers, delimiter=';')
+                writer = csv.DictWriter(f, fieldnames=output_headers, delimiter=';')
                 writer.writeheader()
                 writer.writerows(synced_data)
             
@@ -238,29 +392,49 @@ def sync_stages():
             print(f"[ERROR] {err_msg}")
             logging.error(err_msg)
 
-    # Вывод критических ошибок в консоль
-    if report_out_of_bounds:
-        print("SUSPICIOUS CASES (Check logs for details):")
+    if report_out_of_bounds and not config.BRIEF_CONSOLE:
+        print("Out-of-bounds cases (see log for details):")
         for err in report_out_of_bounds:
-            print(err.split(')')[0] + ')') 
+            print(f"[ERROR] {err}")
 
     if not config.BRIEF_CONSOLE:
         print("Script ended: SYNC_GEOSTAGES")
 
     # СВОДКА СИНХРОНИЗАЦИИ В ЛОГ
     logging.info("=== GEO STAGE SYNC SUMMARY ===")
-    
+
     audit_lists = [
-        ('STAGES UPDATED (FIX)', report_fixed),
-        ('STAGES MATCHING (OK)', [f"Total matches: {len(report_ok)}"]),
-        ('SKIPPED (NO AGE DATA)', report_skipped),
-        ('ERRORS (OUT OF BOUNDS)', report_out_of_bounds)
+        (
+            'STAGES UPDATED (FIX)',
+            [f"Total updated: {len(report_fixed)}"],
+            len(report_fixed),
+            logging.WARNING if report_fixed else logging.INFO,
+        ),
+        (
+            'STAGES MATCHING (OK)',
+            [f"Total matches: {len(report_ok)}"],
+            len(report_ok),
+            logging.INFO,
+        ),
+        ('AGES FILLED FROM STAGE', report_filled, len(report_filled), logging.INFO),
+        (
+            'SKIPPED (NO AGE DATA)',
+            report_skipped,
+            len(report_skipped),
+            logging.WARNING if report_skipped else logging.INFO,
+        ),
+        (
+            'ERRORS (OUT OF BOUNDS)',
+            report_out_of_bounds,
+            len(report_out_of_bounds),
+            logging.ERROR if report_out_of_bounds else logging.INFO,
+        ),
     ]
 
-    for idx, (title, items) in enumerate(audit_lists, 1):
-        logging.info(f"[{idx}] {title} ({len(items)})")
+    for idx, (title, items, count, level) in enumerate(audit_lists, 1):
+        logging.log(level, f"[{idx}] {title} ({count})")
         for item in items:
-            logging.info(item)
+            logging.log(level, item)
 
     logging.info("--- SCRIPT END: SYNC_GEOSTAGES ---")
     return saved

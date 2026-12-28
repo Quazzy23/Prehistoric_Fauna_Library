@@ -1868,7 +1868,7 @@ class TaxaTreeCrawler:
                 msg = f"Custom list file not found: {CUSTOM_LIST_PATH}"
                 logger.error(msg)
                 print(f"[ERROR] {msg}")
-                return
+                return False
 
             logger.info(f"Custom list mode active: loading {CUSTOM_LIST_PATH}")
             with open(CUSTOM_LIST_PATH, 'r', encoding='utf-8-sig') as f:
@@ -1913,6 +1913,8 @@ class TaxaTreeCrawler:
             logger.info(f"Target pages saved to: {os.path.abspath(TARGET_PAGES_CSV)}")
         except Exception as e:
             logger.error(f"Failed to save {TARGET_PAGES_CSV}: {e}")
+            print(f"[ERROR] Failed to save {TARGET_PAGES_CSV}: {e}")
+            return False
 
         # 4. Вывод в консоль
         if config.BRIEF_CONSOLE:
@@ -1923,6 +1925,7 @@ class TaxaTreeCrawler:
             print("Script ended: FETCH_TAXA_LIST")
 
         logger.info("--- SCRIPT END: FETCH_TAXA_LIST ---")
+        return True
 
 
 # ==============================================================================
@@ -1938,7 +1941,9 @@ def main():
         fast_mode=FAST_CRAWL
     )
     try:
-        crawler.run()
+        ok = crawler.run()
+        if not ok:
+            sys.exit(1)
     except WikiUnavailableError as e:
         logger.error(str(e))
         print(f"\n[ERROR] {e}", flush=True)
