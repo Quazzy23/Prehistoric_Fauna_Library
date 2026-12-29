@@ -10,11 +10,15 @@ ORDER BY genus ASC, is_type DESC, year ASC;
 -- SELECT * FROM {table_species} WHERE genus = 'Tyrannosaurus';
 
 -- Находки PBDB для конкретного вида (связь по asset_id)
--- status: valid — формация пересекается с возрастом вида; dubious — вне его
+-- age_max/age_min — возраст находки из PBDB, млн лет
+-- status: valid — формация пересекается с возрастом вида; controversial — вне его
 -- SELECT * FROM {table_occurrences} WHERE asset_id = 'Tyrannosaurus_rex';
 
--- Только сомнительные находки
--- SELECT * FROM {table_occurrences} WHERE status = 'dubious';
+-- Возраст каждой находки
+-- SELECT asset_id, formation, age_max, age_min, status FROM {table_occurrences};
+
+-- Только спорные находки
+-- SELECT * FROM {table_occurrences} WHERE status = 'controversial';
 
 -- Таксономия группы
 -- SELECT * FROM {table_taxonomy};

@@ -33,6 +33,7 @@ MAX_ATTEMPTS = 5
 OCCURRENCE_PAGE_LIMIT = 5000
 FORMATION_BATCH_SIZE = 40
 FORMATION_BATCH_LIMIT = 5000
+PBDB_FORMATION_MAX_RELIABLE_SPAN_MA = 50.0
 WORKERS = max(1, min(8, int(getattr(internal_config, "MAX_WORKERS", 8) or 8)))
 TAXON_BATCH_SIZE = 80
 OCCURRENCE_BATCH_SIZE = 80
@@ -87,11 +88,15 @@ def clean_text(value):
     return str(value).strip()
 
 
-def normalize_formation_key(name):
-    text = clean_text(name)
-    if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+def normalize_formation_name(value):
+    text = clean_text(value)
+    while len(text) >= 2 and text[0] == '"' and text[-1] == '"':
         text = text[1:-1].strip()
-    return " ".join(text.split()).casefold()
+    return " ".join(text.split())
+
+
+def normalize_formation_key(name):
+    return normalize_formation_name(name).casefold()
 
 
 def is_valid_formation_name(value):
@@ -111,8 +116,9 @@ def sanitize_formation_name(value):
     raw = clean_text(value)
     if not raw:
         return ""
-    if is_valid_formation_name(raw):
-        return raw
+    name = normalize_formation_name(raw)
+    if is_valid_formation_name(name):
+        return name
     with _unknown_formation_lock:
         first_report = raw not in _unknown_formation_values
         _unknown_formation_values.add(raw)
@@ -167,7 +173,7 @@ def extract_pbdb_age_ma(record):
 
 
 def map_pbdb_status(difference, context=""):
-    """Маппит PBDB difference в pbdb_taxon_status."""
+    """Маппит PBDB difference в pbdb_status."""
     raw = clean_text(difference)
     low = raw.lower()
     if not low:
@@ -332,8 +338,9 @@ def fetch_all_taxa(names, workers, progress_label="Parsing PBDB", progress_state
 def extract_occurrence(record):
     result = {}
     for field in internal_config.PBDB_OCCURRENCE_FIELDS:
-        value = record.get(field)
-        if field in ("lat", "lng", "paleolat", "paleolng"):
+        source_field = internal_config.PBDB_OCCURRENCE_SOURCE_FIELDS.get(field, field)
+        value = record.get(source_field)
+        if field in ("lat", "lng", "paleolat", "paleolng", "age_max", "age_min"):
             result[field] = to_float(value)
         elif field == "formation":
             result[field] = sanitize_formation_name(value)
@@ -445,12 +452,44 @@ def build_occurrences_from_batch(records):
     return list(unique.values())
 
 
+def build_formation_occurrence_profiles(results):
+    raw = {}
+    for record in (results or {}).values():
+        if not isinstance(record, dict):
+            continue
+        for occurrence in record.get("occurrences") or []:
+            if not isinstance(occurrence, dict):
+                continue
+            name = normalize_formation_name(occurrence.get("formation"))
+            if not name:
+                continue
+            key = name.casefold()
+            entry = raw.setdefault(key, {"max_values": [], "min_values": [], "cc": set()})
+            age_max = to_float(occurrence.get("age_max"))
+            age_min = to_float(occurrence.get("age_min"))
+            if age_max is not None and age_min is not None:
+                entry["max_values"].append(max(age_max, age_min))
+                entry["min_values"].append(min(age_max, age_min))
+            for code in clean_text(occurrence.get("cc")).split(","):
+                code = code.strip().upper()
+                if code:
+                    entry["cc"].add(code)
+    profiles = {}
+    for key, entry in raw.items():
+        profiles[key] = {
+            "max_ma": max(entry["max_values"]) if entry["max_values"] else None,
+            "min_ma": min(entry["min_values"]) if entry["min_values"] else None,
+            "cc": entry["cc"],
+        }
+    return profiles
+
+
 def collect_formation_names(results):
     names = {}
     for record in results.values():
         for occurrence in record.get("occurrences") or []:
-            name = clean_text(occurrence.get("formation"))
-            if is_valid_formation_name(name):
+            name = sanitize_formation_name(occurrence.get("formation"))
+            if name:
                 names[name] = name
     return sorted(names.values(), key=lambda x: x.casefold())
 
@@ -509,7 +548,62 @@ def get_formation_records_batch(names, context):
     return records
 
 
-def fetch_formations_metadata(formation_names, workers):
+def parse_formation_records(records):
+    parsed = []
+    seen = set()
+    cc_all = set()
+    for record in records or []:
+        if not isinstance(record, dict):
+            continue
+        codes = set()
+        for code in clean_text(record.get("cc_list")).split(","):
+            code = code.strip().upper()
+            if code:
+                codes.add(code)
+        cc_all.update(codes)
+        max_ma = to_float(record.get("max_ma"))
+        min_ma = to_float(record.get("min_ma"))
+        if max_ma is None or min_ma is None:
+            continue
+        max_ma, min_ma = max(max_ma, min_ma), min(max_ma, min_ma)
+        key = (max_ma, min_ma, tuple(sorted(codes)))
+        if key in seen:
+            continue
+        seen.add(key)
+        parsed.append({"max_ma": max_ma, "min_ma": min_ma, "cc": codes})
+    return parsed, cc_all
+
+
+def select_formation_records(name, parsed, profile):
+    if not parsed:
+        return None, None
+    selected = parsed
+    if len(parsed) > 1 and profile and profile.get("max_ma") is not None and profile.get("min_ma") is not None:
+        occ_max = profile["max_ma"]
+        occ_min = profile["min_ma"]
+        occ_cc = profile.get("cc") or set()
+        candidates = [
+            record for record in parsed
+            if (not record["cc"] or not occ_cc or record["cc"] & occ_cc)
+            and record["max_ma"] >= occ_max - 1e-9
+            and record["min_ma"] <= occ_min + 1e-9
+        ]
+        if candidates:
+            min_span = min(record["max_ma"] - record["min_ma"] for record in candidates)
+            narrowed = [
+                record for record in candidates
+                if record["max_ma"] - record["min_ma"] <= min_span + 1e-9
+            ]
+            if len(narrowed) < len(parsed):
+                selected = narrowed
+                logger.info(
+                    f"{name}: [FORMATION_RECORD_PICK] {len(parsed)} records -> "
+                    f"{format_age_ma_range(max(r['max_ma'] for r in selected), min(r['min_ma'] for r in selected))} Ma"
+                )
+    return max(record["max_ma"] for record in selected), min(record["min_ma"] for record in selected)
+
+
+def fetch_formations_metadata(formation_names, workers, occurrence_profiles=None):
     if not formation_names:
         return {}, []
 
@@ -532,25 +626,33 @@ def fetch_formations_metadata(formation_names, workers):
             if key:
                 records_by_key.setdefault(key, []).append(record)
 
+    profiles = occurrence_profiles or {}
     metadata = {}
     missing_formations = []
     for name in sorted(formation_names, key=lambda x: x.casefold()):
-        records = records_by_key.get(normalize_formation_key(name), [])
-        max_values = [to_float(record.get("max_ma")) for record in records]
-        min_values = [to_float(record.get("min_ma")) for record in records]
-        max_values = [value for value in max_values if value is not None]
-        min_values = [value for value in min_values if value is not None]
-
-        cc_codes = []
-        for record in records:
-            for code in clean_text(record.get("cc_list")).split(","):
-                code = code.strip()
-                if code and code not in cc_codes:
-                    cc_codes.append(code)
+        key = normalize_formation_key(name)
+        records = records_by_key.get(key, [])
+        parsed, cc_codes = parse_formation_records(records)
+        profile = profiles.get(key)
+        max_ma, min_ma = select_formation_records(name, parsed, profile)
+        if (
+            max_ma is not None
+            and min_ma is not None
+            and profile
+            and profile.get("max_ma") is not None
+            and profile.get("min_ma") is not None
+            and max_ma - min_ma > PBDB_FORMATION_MAX_RELIABLE_SPAN_MA
+        ):
+            logger.warning(
+                f"{name}: [FORMATION_OCCURRENCE_FALLBACK] PBDB "
+                f"{format_age_ma_range(max_ma, min_ma)} Ma -> occurrences "
+                f"{format_age_ma_range(profile['max_ma'], profile['min_ma'])} Ma"
+            )
+            max_ma, min_ma = profile["max_ma"], profile["min_ma"]
 
         metadata[name] = {
-            "max_ma": max(max_values) if max_values else None,
-            "min_ma": min(min_values) if min_values else None,
+            "max_ma": max_ma,
+            "min_ma": min_ma,
             "cc": ",".join(sorted(cc_codes)),
         }
         if not records:
@@ -691,7 +793,7 @@ def format_pbdb_data(data):
     for idx, key in enumerate(keys):
         record = data[key]
         lines.append(f"    {json.dumps(key, ensure_ascii=False)}: {{")
-        lines.append(f"        \"pbdb_taxon_status\": {json.dumps(record.get('pbdb_taxon_status', ''), ensure_ascii=False)},")
+        lines.append(f"        \"pbdb_status\": {json.dumps(record.get('pbdb_status', ''), ensure_ascii=False)},")
         lines.append(f"        \"type_specimen\": {json.dumps(record.get('type_specimen', ''), ensure_ascii=False)},")
         lines.append(f"        \"pbdb_age_ma\": {json.dumps(record.get('pbdb_age_ma', ''), ensure_ascii=False)},")
         occurrences = record.get("occurrences") or []
@@ -772,8 +874,8 @@ def log_occurrence_values(occurrence):
 
 def log_species_details(key, record, info=None):
     occurrences = record.get("occurrences") or []
-    status = record.get("pbdb_taxon_status", "")
-    if status == "not_found":
+    status = record.get("pbdb_status", "")
+    if isinstance(info, dict) and info.get("not_found"):
         level = logging.ERROR
     elif isinstance(info, dict) and info.get("used_fallback"):
         level = logging.WARNING
@@ -847,7 +949,7 @@ def parse_pbdb():
         record = resolved.get(key)
         if record is None:
             results[key] = {
-                "pbdb_taxon_status": "not_found",
+                "pbdb_status": "",
                 "type_specimen": "",
                 "pbdb_age_ma": "",
                 "occurrences": [],
@@ -876,7 +978,7 @@ def parse_pbdb():
             or clean_text(record.get("accepted_no"))
         )
         results[key] = {
-            "pbdb_taxon_status": status,
+            "pbdb_status": status,
             "type_specimen": type_specimen,
             "pbdb_age_ma": extract_pbdb_age_ma(record),
             "occurrences": [],
@@ -979,9 +1081,12 @@ def parse_pbdb():
     _end_console_progress()
 
     formation_names = collect_formation_names(results)
+    formation_occurrence_profiles = build_formation_occurrence_profiles(results)
     missing_formations = []
     try:
-        formations, missing_formations = fetch_formations_metadata(formation_names, workers)
+        formations, missing_formations = fetch_formations_metadata(
+            formation_names, workers, formation_occurrence_profiles
+        )
     except Exception as e:
         msg = f"PBDB formation metadata lookup failed: {e}"
         logger.error(msg)
@@ -1009,7 +1114,7 @@ def parse_pbdb():
     for key in sorted(results.keys(), key=lambda x: x.lower()):
         record = results[key]
         info = meta[key]
-        status = record.get("pbdb_taxon_status", "")
+        status = record.get("pbdb_status", "") or "empty"
         status_counts[status] = status_counts.get(status, 0) + 1
         occurrence_count += len(record.get("occurrences") or [])
 

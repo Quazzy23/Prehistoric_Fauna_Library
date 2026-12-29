@@ -37,7 +37,7 @@ os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
 MISSING_VAL = "-"
 
 OCCURRENCE_STATUS_VALID = "valid"
-OCCURRENCE_STATUS_DUBIOUS = "dubious"
+OCCURRENCE_STATUS_CONTROVERSIAL = "controversial"
 OCCURRENCE_AGE_TOLERANCE_MA = 2.5
 
 logging.basicConfig(
@@ -72,11 +72,27 @@ def clean_text(val):
     return "" if text == "-" else text
 
 
-def normalize_formation_key(value):
-    text = str(value or "").strip()
-    if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+def normalize_species_status(val):
+    text = clean_text(val)
+    if text.lower() == "provisional":
+        return "controversial"
+    return text
+
+
+def normalize_pbdb_status(val):
+    text = clean_text(val)
+    return "" if text.lower() == "not_found" else text
+
+
+def clean_formation_name(value):
+    text = clean_text(value)
+    while len(text) >= 2 and text[0] == '"' and text[-1] == '"':
         text = text[1:-1].strip()
-    return " ".join(text.split()).casefold()
+    return " ".join(text.split())
+
+
+def normalize_formation_key(value):
+    return clean_formation_name(value).casefold()
 
 
 def build_formation_age_index(formations):
@@ -122,8 +138,21 @@ def get_stages_for_interval(age_max, age_min, stage_intervals):
     return {
         stage_name
         for stage_name, top_ma, base_ma in stage_intervals
-        if interval_max >= top_ma and interval_min <= base_ma
+        if min(interval_max, base_ma) - max(interval_min, top_ma) > 1e-9
     }
+
+
+def ages_compatible(age_max, age_min, other_max, other_min, stage_intervals=None):
+    age_max, age_min = max(age_max, age_min), min(age_max, age_min)
+    other_max, other_min = max(other_max, other_min), min(other_max, other_min)
+    if other_min <= age_max and other_max >= age_min:
+        return True
+    age_gap = max(other_min - age_max, age_min - other_max)
+    if age_gap <= OCCURRENCE_AGE_TOLERANCE_MA:
+        return True
+    age_stages = get_stages_for_interval(age_max, age_min, stage_intervals)
+    other_stages = get_stages_for_interval(other_max, other_min, stage_intervals)
+    return bool(age_stages & other_stages)
 
 
 def classify_occurrence(
@@ -132,6 +161,8 @@ def classify_occurrence(
     formation_name,
     formation_ages,
     stage_intervals=None,
+    occurrence_age_max=None,
+    occurrence_age_min=None,
 ):
     species_max = to_float_or_none(species_age_max)
     species_min = to_float_or_none(species_age_min)
@@ -146,22 +177,18 @@ def classify_occurrence(
     formation_max, formation_min = record
     if formation_max is None or formation_min is None:
         return OCCURRENCE_STATUS_VALID
-    if formation_max < formation_min:
-        formation_max, formation_min = formation_min, formation_max
+    formation_max, formation_min = max(formation_max, formation_min), min(formation_max, formation_min)
 
-    if formation_min <= species_max and formation_max >= species_min:
-        return OCCURRENCE_STATUS_VALID
+    if not ages_compatible(species_max, species_min, formation_max, formation_min, stage_intervals):
+        return OCCURRENCE_STATUS_CONTROVERSIAL
 
-    age_gap = max(formation_min - species_max, species_min - formation_max)
-    if age_gap <= OCCURRENCE_AGE_TOLERANCE_MA:
-        return OCCURRENCE_STATUS_VALID
+    occurrence_max = to_float_or_none(occurrence_age_max)
+    occurrence_min = to_float_or_none(occurrence_age_min)
+    if occurrence_max is not None and occurrence_min is not None:
+        if not ages_compatible(occurrence_max, occurrence_min, formation_max, formation_min, stage_intervals):
+            return OCCURRENCE_STATUS_CONTROVERSIAL
 
-    species_stages = get_stages_for_interval(species_max, species_min, stage_intervals)
-    formation_stages = get_stages_for_interval(formation_max, formation_min, stage_intervals)
-    if species_stages & formation_stages:
-        return OCCURRENCE_STATUS_VALID
-
-    return OCCURRENCE_STATUS_DUBIOUS
+    return OCCURRENCE_STATUS_VALID
 
 
 def species_pbdb_key(row):
@@ -202,22 +229,30 @@ def load_existing_occurrences():
         ]
         has_status = "status" in columns
         select_status = "status" if has_status else "'' AS status"
+        select_age_max = "age_max" if "age_max" in columns else "NULL AS age_max"
+        select_age_min = "age_min" if "age_min" in columns else "NULL AS age_min"
         cursor.execute(
             f"SELECT asset_id, formation, cc, state, lat, lng, paleolat, paleolng, "
-            f"{select_status} FROM [{internal_config.TABLE_OCCURRENCES}]"
+            f"{select_status}, {select_age_max}, {select_age_min} "
+            f"FROM [{internal_config.TABLE_OCCURRENCES}]"
         )
-        for asset_id, formation, cc, state, lat, lng, paleolat, paleolng, status in cursor.fetchall():
+        for (
+            asset_id, formation, cc, state, lat, lng, paleolat, paleolng,
+            status, age_max, age_min,
+        ) in cursor.fetchall():
             key = str(asset_id or "").strip()
             if not key:
                 continue
             result.setdefault(key, []).append({
-                "formation": formation,
+                "formation": clean_formation_name(formation),
                 "cc": cc,
                 "state": state,
                 "lat": lat,
                 "lng": lng,
                 "paleolat": paleolat,
                 "paleolng": paleolng,
+                "age_max": age_max,
+                "age_min": age_min,
                 "status": status,
             })
         conn.close()
@@ -284,7 +319,7 @@ def sync_formations_table(cursor, current_metadata):
     )
     existing_rows = {}
     for formation, max_ma, min_ma, cc, source in cursor.fetchall():
-        name = str(formation or "").strip()
+        name = clean_formation_name(formation)
         if name:
             source_value = str(source or "pbdb").strip().lower()
             if source_value not in ("wiki", "geo", "pbdb"):
@@ -296,11 +331,11 @@ def sync_formations_table(cursor, current_metadata):
                 source_value,
             )
 
-    metadata = {
-        str(name).strip(): record
-        for name, record in (current_metadata or {}).items()
-        if str(name).strip()
-    }
+    metadata = {}
+    for raw_name, record in (current_metadata or {}).items():
+        name = clean_formation_name(raw_name)
+        if name:
+            metadata[name] = record
     metadata_lower = {name.casefold(): record for name, record in metadata.items()}
 
     cursor.execute(
@@ -316,9 +351,9 @@ def sync_formations_table(cursor, current_metadata):
             "WHERE formation IS NOT NULL AND TRIM(formation) <> ''"
         )
         referenced.update(
-            str(formation).strip()
+            clean_formation_name(formation)
             for (formation,) in cursor.fetchall()
-            if formation is not None and str(formation).strip()
+            if clean_formation_name(formation)
         )
 
     rows = []
@@ -515,16 +550,17 @@ def build_database():
                 asset_id TEXT,
                 genus TEXT, species TEXT, is_type BOOLEAN, is_extant BOOLEAN,
                 status TEXT, pbdb_status TEXT, type_specimen TEXT,
-                clade TEXT, stage TEXT, age_max REAL, age_min REAL, author TEXT, year INTEGER
+                clade TEXT, age_max REAL, age_min REAL, stage TEXT, formation TEXT,
+                cc TEXT, author TEXT, year INTEGER
             )""")
 
         # Таблица находок PBDB текущей группы (связь с видом по asset_id)
         cursor.execute(f"""
             CREATE TABLE [{internal_config.TABLE_OCCURRENCES}] (
                 asset_id TEXT,
-                formation TEXT, cc TEXT, state TEXT,
-                lat REAL, lng REAL, paleolat REAL, paleolng REAL,
-                status TEXT
+                formation TEXT, status TEXT,
+                age_max REAL, age_min REAL, cc TEXT, state TEXT,
+                lat REAL, lng REAL, paleolat REAL, paleolng REAL
             )""")
         cursor.execute(
             f"CREATE INDEX [idx_{internal_config.TABLE_OCCURRENCES}_asset_id] "
@@ -610,7 +646,7 @@ def build_database():
     # В) Виды и находки PBDB
     logging.info("Starting Species import...")
     imported_occ = 0
-    imported_dubious = 0
+    imported_controversial = 0
     try:
         for row in data_species:
             is_catalog = "asset_id" in row
@@ -619,8 +655,10 @@ def build_database():
                 if is_catalog else ""
             ) or f"{row['genus']}_{row['species']}"
 
-            status_val = row.get('taxon_status') if is_catalog else row.get('status')
-            pbdb_status_val = (row.get('pbdb_taxon_status') or "") if is_catalog else ""
+            status_val = normalize_species_status(
+                row.get('taxon_status') if is_catalog else row.get('status')
+            )
+            pbdb_status_val = normalize_pbdb_status(row.get('pbdb_status')) if is_catalog else ""
             type_specimen_val = (row.get('type_specimen') or "") if is_catalog else ""
             stage_val = row.get('geo_stage') if is_catalog else row.get('stage')
             age_max_val = to_float_or_none(row.get('age_max'))
@@ -633,15 +671,56 @@ def build_database():
             clean_year = re.sub(r'\D', '', str(raw_y)) if raw_y is not None else None
             year_val = int(clean_year) if clean_year else None
 
+            occurrences = get_species_occurrences(row)
+            prepared_occurrences = []
+            valid_formations = set()
+            valid_cc = set()
+            if isinstance(occurrences, list):
+                for occ in occurrences:
+                    if not isinstance(occ, dict):
+                        continue
+                    formation_val = clean_formation_name(occ.get('formation'))
+                    cc_val = clean_text(occ.get('cc'))
+                    occ_status = classify_occurrence(
+                        age_max_val,
+                        age_min_val,
+                        formation_val,
+                        formation_ages,
+                        stage_intervals,
+                        occurrence_age_max=occ.get('age_max'),
+                        occurrence_age_min=occ.get('age_min'),
+                    )
+                    prepared_occurrences.append((
+                        asset_id_val,
+                        formation_val,
+                        occ_status,
+                        to_float_or_none(occ.get('age_max')),
+                        to_float_or_none(occ.get('age_min')),
+                        cc_val,
+                        clean_text(occ.get('state')),
+                        to_float_or_none(occ.get('lat')),
+                        to_float_or_none(occ.get('lng')),
+                        to_float_or_none(occ.get('paleolat')),
+                        to_float_or_none(occ.get('paleolng')),
+                    ))
+                    if occ_status == OCCURRENCE_STATUS_VALID:
+                        if formation_val:
+                            valid_formations.add(formation_val)
+                        if cc_val:
+                            valid_cc.add(cc_val)
+
+            formations_val = ", ".join(sorted(valid_formations, key=str.casefold))
+            cc_val = ", ".join(sorted(valid_cc))
+
             cursor.execute(f"""
                 INSERT INTO [{internal_config.TABLE_SPECIES}] 
                 (asset_id, genus, species, is_type, is_extant, status, pbdb_status,
-                 type_specimen, clade, stage, age_max, age_min, author, year)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                 type_specimen, clade, age_max, age_min, stage, formation, cc, author, year)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (asset_id_val, row['genus'], row['species'], is_type_val, is_extant_val,
                  status_val, pbdb_status_val, type_specimen_val,
-                 row.get('clade'), stage_val, age_max_val, age_min_val,
-                 row.get('author'), year_val))
+                 row.get('clade'), age_max_val, age_min_val, stage_val, formations_val,
+                 cc_val, row.get('author'), year_val))
 
             current_progress += 1
             if not config.BRIEF_CONSOLE:
@@ -649,49 +728,28 @@ def build_database():
                 sys.stdout.flush()
                 time.sleep(0.0001)
 
-            occurrences = get_species_occurrences(row)
             cursor.execute(
                 f"DELETE FROM [{internal_config.TABLE_OCCURRENCES}] WHERE asset_id = ?",
                 (asset_id_val,),
             )
-            if isinstance(occurrences, list):
-                for occ in occurrences:
-                    if not isinstance(occ, dict):
-                        continue
-                    formation_val = clean_text(occ.get('formation'))
-                    occ_status = classify_occurrence(
-                        age_max_val,
-                        age_min_val,
-                        formation_val,
-                        formation_ages,
-                        stage_intervals,
-                    )
-                    cursor.execute(f"""
-                        INSERT INTO [{internal_config.TABLE_OCCURRENCES}]
-                        (asset_id, formation, cc, state, lat, lng, paleolat, paleolng, status)
-                        VALUES (?,?,?,?,?,?,?,?,?)""",
-                        (
-                            asset_id_val,
-                            formation_val,
-                            clean_text(occ.get('cc')),
-                            clean_text(occ.get('state')),
-                            to_float_or_none(occ.get('lat')),
-                            to_float_or_none(occ.get('lng')),
-                            to_float_or_none(occ.get('paleolat')),
-                            to_float_or_none(occ.get('paleolng')),
-                            occ_status,
-                        ))
-                    imported_occ += 1
-                    if occ_status == OCCURRENCE_STATUS_DUBIOUS:
-                        imported_dubious += 1
-                    current_progress += 1
-                    if not config.BRIEF_CONSOLE:
-                        sys.stdout.write(f"\rImporting... [{current_progress}/{total_items}]")
-                        sys.stdout.flush()
+            for occ_record in prepared_occurrences:
+                cursor.execute(f"""
+                    INSERT INTO [{internal_config.TABLE_OCCURRENCES}]
+                    (asset_id, formation, status, age_max, age_min, cc, state,
+                     lat, lng, paleolat, paleolng)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                    occ_record)
+                imported_occ += 1
+                if occ_record[2] == OCCURRENCE_STATUS_CONTROVERSIAL:
+                    imported_controversial += 1
+                current_progress += 1
+                if not config.BRIEF_CONSOLE:
+                    sys.stdout.write(f"\rImporting... [{current_progress}/{total_items}]")
+                    sys.stdout.flush()
         logging.info(f"Species table: OK (Imported {n_species} records)")
         logging.info(
             f"Occurrences table: OK (Imported {imported_occ} records; "
-            f"valid: {imported_occ - imported_dubious}, dubious: {imported_dubious})"
+            f"valid: {imported_occ - imported_controversial}, controversial: {imported_controversial})"
         )
     except Exception as e: 
         errors.append(f"Species import failed: {e}")

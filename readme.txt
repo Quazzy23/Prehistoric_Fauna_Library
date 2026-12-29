@@ -73,6 +73,7 @@ PFL — научный ETL-пайплайн и DAM-система для 3D-ре
                                в числовых age_max/age_min, пустые даты —
                                границами stage)
    6. parse_pbdb.py          — tables/pbdb_fauna.json (статус, тип, находки PBDB;
+                               у находок age_max/age_min из PBDB max_ma/min_ma;
                                pbdb_age_ma остаётся только в сыром JSON;
                                некорректные formation очищаются до пустой строки),
                                tables/pbdb_formations.json (валидные формации:
@@ -85,9 +86,10 @@ PFL — научный ETL-пайплайн и DAM-система для 3D-ре
    9. build_catalog.py       — catalog/<mode>.json (мастер-каталог: карточка
                                вида без находок)
   10. build_db.py            — database/prehistoric_library.sqlite,
-                               database/sql/queries.sql (находки из pbdb_fauna.json;
-                               статусы valid/dubious по formations.json:
-                               пересечение, допуск 2,5 млн лет или общий ярус)
+                               database/sql/queries.sql (находки из pbdb_fauna.json
+                               с age_max/age_min; статусы valid/dubious
+                               по formations.json: пересечение, допуск 2,5 млн лет
+                               или общий ярус)
 
 РЕЗУЛЬТАТ:
    - catalog/<mode>.json                 — мастер-каталог (истина по видам)

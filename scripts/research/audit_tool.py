@@ -49,21 +49,26 @@ def clean_value(value):
     return str(value).strip()
 
 
+def normalize_pbdb_status(value):
+    status = clean_value(value)
+    return "" if status.lower() == "not_found" else status
+
+
 def normalize_pbdb_record(record):
     if not isinstance(record, dict):
         return {
-            "pbdb_taxon_status": "not_found",
+            "pbdb_status": "",
             "type_specimen": "",
         }
     return {
-        "pbdb_taxon_status": clean_value(record.get("pbdb_taxon_status")) or "not_found",
+        "pbdb_status": normalize_pbdb_status(record.get("pbdb_status")),
         "type_specimen": clean_value(record.get("type_specimen")),
     }
 
 
 def pbdb_summary(record):
     record = normalize_pbdb_record(record)
-    status = record["pbdb_taxon_status"]
+    status = record["pbdb_status"] or "-"
     type_specimen = record["type_specimen"] or "-"
     return f"{status} | {type_specimen}"
 
@@ -73,10 +78,10 @@ def describe_pbdb_change(key, old_record, new_record):
     new_record = normalize_pbdb_record(new_record)
 
     parts = []
-    old_status = old_record["pbdb_taxon_status"]
-    new_status = new_record["pbdb_taxon_status"]
+    old_status = old_record["pbdb_status"]
+    new_status = new_record["pbdb_status"]
     if old_status != new_status:
-        parts.append(f"status {old_status} -> {new_status}")
+        parts.append(f"status {old_status or '-'} -> {new_status or '-'}")
 
     old_type = old_record["type_specimen"]
     new_type = new_record["type_specimen"]
@@ -367,7 +372,7 @@ def run_final_audit():
             pbdb_key = f"PBDB:{g}:{s}"
             pbdb_record = pbdb_index.get(full_name.lower())
             if pbdb_record is None:
-                logger.error(f"{full_name}: PBDB record missing; treated as not_found")
+                logger.error(f"{full_name}: PBDB record missing; pbdb_status left empty")
             pbdb_fact = normalize_pbdb_record(pbdb_record)
             current_facts[pbdb_key] = pbdb_fact
             seen_pbdb_keys.add(pbdb_key)

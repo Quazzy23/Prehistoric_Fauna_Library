@@ -43,9 +43,15 @@ MAX_WORKERS = 8
 PBDB_API_URL = "https://paleobiodb.org/data1.2"
 PBDB_OCCURRENCE_FIELDS = [
     "formation", "cc", "state", "lat", "lng", "paleolat", "paleolng",
+    "age_max", "age_min",
 ]
+PBDB_OCCURRENCE_SOURCE_FIELDS = {
+    "age_max": "max_ma",
+    "age_min": "min_ma",
+}
 PBDB_UNKNOWN_FORMATION_MARKERS = {
     "?", "unknown", "unidentified", "undetermined", "indet", "n/a", "na", "none",
+    "upper", "lower", "middle", "undifferentiated", "unnamed",
 }
 
 # СПРАВОЧНИК СТРАН (UNICODE CLDR)
@@ -254,7 +260,7 @@ CATALOG_WIKI_FIELDS = [
     "geo_stage", "age_max", "age_min", "author", "year",
 ]
 
-CATALOG_PBDB_FIELDS = ["pbdb_taxon_status", "type_specimen"]
+CATALOG_PBDB_FIELDS = ["pbdb_status", "type_specimen"]
 
 CATALOG_PRODUCTION_FIELDS = [
     "m_status", "stage", "claimed_by",

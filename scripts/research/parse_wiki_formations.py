@@ -120,6 +120,13 @@ def clean_text(value):
     return str(value).strip()
 
 
+def normalize_formation_name(value):
+    text = clean_text(value)
+    while len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+        text = text[1:-1].strip()
+    return " ".join(text.split())
+
+
 def to_float(value):
     if value is None:
         return None
@@ -768,7 +775,7 @@ def load_occurrence_countries(path):
         for occurrence in record.get("occurrences") or []:
             if not isinstance(occurrence, dict):
                 continue
-            formation = clean_text(occurrence.get("formation"))
+            formation = normalize_formation_name(occurrence.get("formation"))
             if not formation:
                 continue
             codes = {
@@ -1199,6 +1206,7 @@ def pick_age(pbdb_record, wiki_age, name):
     if p_within_g:
         result["source"] = "pbdb"
         if abs(p_older - w_older) <= 1e-9 and abs(p_younger - w_younger) <= 1e-9:
+            result["source"] = "geo"
             logger.info(
                 f"{name}: [GEO_CONFIRM] PBDB {p_age} = {geo_label}"
             )
@@ -1266,9 +1274,14 @@ def parse_wiki_formations():
 
     try:
         with open(PBDB_FORMATIONS_FILE, "r", encoding="utf-8") as f:
-            pbdb_data = json.load(f)
-        if not isinstance(pbdb_data, dict):
+            loaded_pbdb_data = json.load(f)
+        if not isinstance(loaded_pbdb_data, dict):
             raise ValueError("root must be an object")
+        pbdb_data = {}
+        for raw_name, record in loaded_pbdb_data.items():
+            name = normalize_formation_name(raw_name)
+            if name and isinstance(record, dict):
+                pbdb_data[name] = record
     except Exception as e:
         msg = f"Failed to read PBDB formations: {e}"
         logger.error(msg)
@@ -1498,9 +1511,11 @@ def parse_wiki_formations():
         return False
 
     summary = (
-        f"Formations: {total}, wiki: {stats['wiki']}, geo: {stats['geo']}, "
-        f"pbdb: {stats['pbdb']} (confirmed: {stats['pbdb_confirmed']}, "
-        f"contained: {stats['pbdb_contained']}, fallback: {stats['pbdb_fallback']}; "
+        f"Formations: {total}, wiki: {stats['wiki']}, "
+        f"geo: {stats['geo']} (confirmed: {stats['pbdb_confirmed']}, "
+        f"refine: {stats['geo_refine']}, conflict: {stats['geo_conflict']}), "
+        f"pbdb: {stats['pbdb']} (contained: {stats['pbdb_contained']}, "
+        f"fallback: {stats['pbdb_fallback']}; "
         f"no valid page: {stats['no_valid_page']}, ambiguous: {stats['ambiguous']}, "
         f"no age: {stats['no_age']}), matched pages: {stats['matched_pages']}, "
         f"wiki search: {stats['search_hits']}/{len(pending_search_names)} with results, "

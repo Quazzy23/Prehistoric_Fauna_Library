@@ -39,6 +39,11 @@ def clean(val):
     return "" if s == "-" else s
 
 
+def normalize_pbdb_status(val):
+    s = clean(val)
+    return "" if s.lower() == "not_found" else s
+
+
 def to_float_or_none(val):
     if val is None:
         return None
@@ -84,7 +89,7 @@ def make_default_entry(genus, species):
         "author": "",
         "year": None,
         # PBDB
-        "pbdb_taxon_status": "",
+        "pbdb_status": "",
         "type_specimen": "",
         # production
         "m_status": "free",
@@ -136,7 +141,7 @@ def normalize_entry(entry, genus, species):
     ):
         entry.pop(obsolete_key, None)
 
-    entry["pbdb_taxon_status"] = clean(entry.get("pbdb_taxon_status"))
+    entry["pbdb_status"] = normalize_pbdb_status(entry.get("pbdb_status"))
     entry["type_specimen"] = clean(entry.get("type_specimen"))
 
     if "year" not in entry:
@@ -218,11 +223,11 @@ def apply_research_fields(entry, row):
 
 def apply_pbdb_fields(entry, pbdb_entry):
     if not isinstance(pbdb_entry, dict):
-        entry["pbdb_taxon_status"] = "not_found"
+        entry["pbdb_status"] = ""
         entry["type_specimen"] = ""
         return
 
-    entry["pbdb_taxon_status"] = clean(pbdb_entry.get("pbdb_taxon_status")) or "not_found"
+    entry["pbdb_status"] = normalize_pbdb_status(pbdb_entry.get("pbdb_status"))
     entry["type_specimen"] = clean(pbdb_entry.get("type_specimen"))
 
 
