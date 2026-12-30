@@ -39,9 +39,19 @@ def clean(val):
     return "" if s == "-" else s
 
 
+def normalize_taxon_status(val):
+    s = clean(val)
+    return "dubium" if s.lower() == "dubious" else s
+
+
 def normalize_pbdb_status(val):
     s = clean(val)
-    return "" if s.lower() == "not_found" else s
+    low = s.lower()
+    if low == "not_found":
+        return ""
+    if low == "dubious":
+        return "dubium"
+    return s
 
 
 def to_float_or_none(val):
@@ -141,6 +151,7 @@ def normalize_entry(entry, genus, species):
     ):
         entry.pop(obsolete_key, None)
 
+    entry["taxon_status"] = normalize_taxon_status(entry.get("taxon_status"))
     entry["pbdb_status"] = normalize_pbdb_status(entry.get("pbdb_status"))
     entry["type_specimen"] = clean(entry.get("type_specimen"))
 
@@ -199,7 +210,7 @@ def find_migrated_entry(genus, species, migrations, old_catalog_dict, consumed_k
 
 
 def apply_research_fields(entry, row):
-    entry["taxon_status"] = clean(row.get("status"))
+    entry["taxon_status"] = normalize_taxon_status(row.get("status"))
     entry["is_type"] = clean(row.get("is_type")).lower() == "true"
     entry["is_extant"] = clean(row.get("is_extant"))
     entry["clade"] = clean(row.get("clade"))

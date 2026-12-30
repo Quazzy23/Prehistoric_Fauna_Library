@@ -68,28 +68,36 @@ PFL — научный ETL-пайплайн и DAM-система для 3D-ре
    2. fetch_geochronology.py — sources/geochronology_ref.csv
    3. fetch_cldr_territories.py — sources/cldr_territories_en.json
    4. parse_wiki_details.py  — parsed/wiki_fauna_raw.csv,
-                               parsed/wiki_taxonomy_tree.csv
+                               parsed/wiki_taxonomy_tree.csv (эпитет типового
+                               вида при миграции уточняется по PBDB,
+                               known_migrations.json обновляется)
    5. sync_geostages.py      — tables/wiki_fauna_synced.csv (ярусы; возраст
                                в числовых age_max/age_min, пустые даты —
                                границами stage)
    6. parse_pbdb.py          — tables/pbdb_fauna.json (статус, тип, находки PBDB;
                                у находок age_max/age_min из PBDB max_ma/min_ma;
                                pbdb_age_ma остаётся только в сыром JSON;
-                               некорректные formation очищаются до пустой строки),
+                               некорректные formation очищаются до пустой строки;
+                               алиасы из FORMATION_NAME_ALIASES в internal_config
+                               сводятся к каноническому названию),
                                tables/pbdb_formations.json (валидные формации:
                                max_ma, min_ma, cc); полный лог — parse_pbdb.log
    7. parse_wiki_formations.py — tables/formations.json (даты формаций:
                                max_ma, min_ma, cc, source = wiki/geo/pbdb);
                                лог — parse_wiki_formations.log
-   8. audit_tool.py          — project_history.txt, deleted_registry.json;
-                               сравнение Wikipedia + PBDB (статус, тип)
+   8. audit_tool.py          — project_history.txt, deleted_registry.json,
+                               known_migrations.json; сравнение Wikipedia + PBDB
+                               (статус, тип; миграции со сменой рода или
+                               исправлением окончания эпитета)
    9. build_catalog.py       — catalog/<mode>.json (мастер-каталог: карточка
                                вида без находок)
   10. build_db.py            — database/prehistoric_library.sqlite,
                                database/sql/queries.sql (находки из pbdb_fauna.json
-                               с age_max/age_min; статусы valid/dubious
+                               с age_max/age_min; статусы valid/controversial
                                по formations.json: пересечение, допуск 2,5 млн лет
-                               или общий ярус)
+                               или общий ярус); загрузка SQLite в публичный
+                               HF-репозиторий БД (HF_DB_REPO_ID) по пути
+                               database/prehistoric_library.sqlite
 
 РЕЗУЛЬТАТ:
    - catalog/<mode>.json                 — мастер-каталог (истина по видам)
@@ -128,6 +136,8 @@ scripts/production/storage_transport.py:
    STORAGE_BACKEND = "local"  -> storage_mock/
    STORAGE_BACKEND = "hf"     -> Hugging Face dataset
                                  (HF_REPO_ID, HF_REPO_TYPE, HF_TOKEN)
+   HF_DB_REPO_ID               -> публичный HF dataset только для БД
+                                 (по умолчанию Quazzy/pfl-storage)
 
 Токен берётся из scripts/local_settings.py (HF_TOKEN) или из
 переменной окружения HF_TOKEN. Токен не коммитится.

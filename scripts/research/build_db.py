@@ -74,21 +74,29 @@ def clean_text(val):
 
 def normalize_species_status(val):
     text = clean_text(val)
-    if text.lower() == "provisional":
+    low = text.lower()
+    if low == "provisional":
         return "controversial"
+    if low == "dubious":
+        return "dubium"
     return text
 
 
 def normalize_pbdb_status(val):
     text = clean_text(val)
-    return "" if text.lower() == "not_found" else text
+    low = text.lower()
+    if low == "not_found":
+        return ""
+    if low == "dubious":
+        return "dubium"
+    return text
 
 
 def clean_formation_name(value):
     text = clean_text(value)
     while len(text) >= 2 and text[0] == '"' and text[-1] == '"':
         text = text[1:-1].strip()
-    return " ".join(text.split())
+    return internal_config.canonical_formation_name(" ".join(text.split()))
 
 
 def normalize_formation_key(value):
@@ -377,6 +385,48 @@ def sync_formations_table(cursor, current_metadata):
         rows,
     )
     logging.info(f"Formations table: OK ({len(rows)} unique formations)")
+
+
+def push_database_to_hf(db_path=DB_FILE, repo_path=None):
+    """Загружает SQLite-базу в Hugging Face репозиторий хранилища."""
+    if not os.path.exists(db_path):
+        logging.error(f"Database file not found for HF upload: {db_path}")
+        return False
+
+    try:
+        from huggingface_hub import HfApi
+        from production import storage_transport
+    except ImportError as e:
+        logging.error(f"HF database upload unavailable: {e}")
+        return False
+
+    repo_id = getattr(storage_transport, "HF_DB_REPO_ID", "")
+    repo_type = getattr(storage_transport, "HF_REPO_TYPE", "dataset")
+    revision = getattr(storage_transport, "HF_REVISION", "main")
+    if not repo_id:
+        logging.error("HF repository id is not configured")
+        return False
+
+    rel_path = repo_path or f"database/{os.path.basename(db_path)}"
+    try:
+        storage_transport._silence_hf()
+        api = HfApi(token=storage_transport._hf_token())
+        api.upload_file(
+            path_or_fileobj=db_path,
+            path_in_repo=rel_path,
+            repo_id=repo_id,
+            repo_type=repo_type,
+            revision=revision,
+            commit_message=f"Update {rel_path} [{config.RESEARCH_MODE}]",
+        )
+        logging.info(
+            f"Database uploaded to HF: {repo_id}/{rel_path} "
+            f"(revision: {revision})"
+        )
+        return True
+    except Exception as e:
+        logging.error(f"HF database upload failed: {e}")
+        return False
 
 
 def build_database():
@@ -799,15 +849,27 @@ def build_database():
 
     logging.info(f"Database saved to {DB_FILE}")
     logging.info(f"SQL queries saved to {SQL_FILE}")
-    logging.info(f"--- SCRIPT END: BUILD_DB ---")
+
+    if not push_database_to_hf():
+        msg = "Database built locally, but upload to Hugging Face failed"
+        logging.error(msg)
+        logging.info("--- SCRIPT END: BUILD_DB (FAILED) ---")
+        if config.BRIEF_CONSOLE:
+            print("HF upload failed")
+        else:
+            print(f"[ERROR] {msg}")
+        return False
+
+    logging.info("--- SCRIPT END: BUILD_DB ---")
 
     if config.BRIEF_CONSOLE:
-        print(f"Database saved ({total_items} records)")
+        print(f"Database saved and pushed to HF ({total_items} records)")
     else:
         print("Import completed.")
         print(f"Imported records: species {n_species}, geochronology {n_geo}, taxonomy {n_taxo}, occurrences {imported_occ}")
         print(f"Database saved to: {DB_FILE}")
         print(f"SQL queries saved to: {SQL_FILE}")
+        print("Database pushed to Hugging Face.")
         print("Script ended: BUILD_DB")
     return True
 

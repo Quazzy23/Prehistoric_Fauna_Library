@@ -41,6 +41,7 @@ def _silence_hf():
 # "hf"    -> Hugging Face dataset (полная отладка)
 STORAGE_BACKEND = "local"
 HF_REPO_ID = "Quazzy/pfl-storage-debug"
+HF_DB_REPO_ID = "Quazzy/pfl-storage"
 HF_REPO_TYPE = "dataset"
 HF_REVISION = "main"
 # Токен берётся из local_settings.HF_TOKEN (fallback: переменная окружения HF_TOKEN)

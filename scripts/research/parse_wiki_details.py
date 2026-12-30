@@ -58,6 +58,16 @@ MAX_WORKERS = internal_config.MAX_WORKERS
 WIKI_TIMEOUT = 20
 MISSING_VAL = "-"
 
+PBDB_API_URL = internal_config.PBDB_API_URL.rstrip("/")
+PBDB_TIMEOUT = 20
+PBDB_MAX_ATTEMPTS = 3
+PBDB_HEADERS = {
+    'User-Agent': f'PrehistoricFaunaLibrary/2.0 ({internal_config.USER_AGENT_CONTACT})',
+    'Accept': 'application/json',
+}
+_pbdb_taxon_cache = {}
+_pbdb_cache_lock = threading.Lock()
+
 MAX_API_ATTEMPTS = 6
 WIKI_UNAVAILABLE_AFTER = 5
 MIN_API_INTERVAL = 0.1
@@ -490,7 +500,7 @@ def determine_article_status(wikitext):
     lead = body.split("\n==", 1)[0]
     lead = wikitext_to_text(lead)
     if re.search(r'\b(?:nomen dubium|dubious species|doubtful species|species inquirenda)\b', lead, re.I):
-        return "dubious"
+        return "dubium"
     return None
 
 
@@ -1422,6 +1432,61 @@ def prefetch_taxonomy_templates(session, target_pages):
 # [4] ИЗВЛЕЧЕНИЕ ВИДОВ, АВТОРОВ И СТАТУСОВ
 # ==============================================================================
 
+def fetch_pbdb_species_record(full_name):
+    key = clean_text(full_name).lower()
+    if not key:
+        return None
+    with _pbdb_cache_lock:
+        if key in _pbdb_taxon_cache:
+            return _pbdb_taxon_cache[key]
+
+    record = None
+    url = f"{PBDB_API_URL}/taxa/list.json"
+    params = {
+        "name": full_name,
+        "rank": "species",
+        "show": "attr,type,app",
+        "vocab": "pbdb",
+        "limit": 20,
+    }
+    for attempt in range(1, PBDB_MAX_ATTEMPTS + 1):
+        try:
+            response = requests.get(
+                url, params=params, headers=PBDB_HEADERS, timeout=PBDB_TIMEOUT
+            )
+            if response.status_code == 200:
+                records = (response.json() or {}).get("records") or []
+                for item in records:
+                    if clean_text(item.get("taxon_name")).lower() == key:
+                        record = item
+                        break
+                if record is None and records:
+                    record = records[0]
+                break
+            if response.status_code in (429, 500, 502, 503, 504):
+                logging.warning(
+                    f"PBDB lookup for '{full_name}' returned HTTP {response.status_code} "
+                    f"(attempt {attempt}/{PBDB_MAX_ATTEMPTS})"
+                )
+                if attempt < PBDB_MAX_ATTEMPTS:
+                    time.sleep(2 * attempt)
+                continue
+            logging.warning(
+                f"PBDB lookup for '{full_name}' failed: HTTP {response.status_code}"
+            )
+            break
+        except Exception as e:
+            logging.warning(
+                f"PBDB lookup error for '{full_name}' (attempt {attempt}/{PBDB_MAX_ATTEMPTS}): {e}"
+            )
+            if attempt < PBDB_MAX_ATTEMPTS:
+                time.sleep(2 * attempt)
+
+    with _pbdb_cache_lock:
+        _pbdb_taxon_cache[key] = record
+    return record
+
+
 class SpeciesDetailsExtractor:
     """Движок извлечения видов, авторов, статусов и научных миграций."""
     def __init__(self, migrations_file_path=None):
@@ -1473,12 +1538,12 @@ class SpeciesDetailsExtractor:
         return (author_clean if len(author_clean) > 1 else MISSING_VAL), year
 
     def determine_status(self, raw_text):
-        """Определяет 5 канонических статусов: valid, provisional, synonym, dubious, nudum."""
+        """Определяет 5 канонических статусов: valid, provisional, synonym, dubium, nudum."""
         text_lower = raw_text.lower()
         if '"' in raw_text or '“' in raw_text or 'nudum' in text_lower:
             return 'nudum'
         if 'dubium' in text_lower or 'dubious' in text_lower:
-            return 'dubious'
+            return 'dubium'
         if re.search(r'\bsynonyms?\b', text_lower):
             return 'synonym'
         if '?' in raw_text:
@@ -1525,8 +1590,45 @@ class SpeciesDetailsExtractor:
             "year": year,
         }
 
+    def resolve_pbdb_migration_species(self, candidate):
+        """Уточняет новый эпитет по PBDB: recombined as с тем же родом и основой эпитета."""
+        old_full = clean_text(candidate.get("old_full"))
+        new_genus = clean_text(candidate.get("new_genus"))
+        old_species = clean_text(candidate.get("old_species")).lower()
+        if not old_full or not new_genus or not old_species:
+            return None
+
+        record = fetch_pbdb_species_record(old_full)
+        if not record:
+            return None
+        difference = clean_text(record.get("difference")).lower()
+        if not difference.startswith("recombined as"):
+            return None
+        if clean_text(record.get("accepted_rank")).lower() != "species":
+            return None
+        accepted_parts = clean_text(record.get("accepted_name")).split()
+        if len(accepted_parts) != 2:
+            return None
+        accepted_genus, accepted_species = accepted_parts[0], accepted_parts[1].lower()
+        if accepted_genus.lower() != new_genus.lower():
+            return None
+        if accepted_species == old_species:
+            return None
+        if not same_epithet_base(old_species, accepted_species):
+            return None
+
+        logging.info(
+            f"{new_genus}: [MIGRATION_PBDB] {old_full} -> "
+            f"{accepted_genus} {accepted_species} ({difference})"
+        )
+        return accepted_species
+
     def resolve_migration_species(self, candidate, audit_buffer):
-        """Резолвит новый видовой эпитет по видам, распарсенным на этой странице."""
+        """Резолвит новый видовой эпитет по PBDB или видам, распарсенным на странице."""
+        pbdb_species = self.resolve_pbdb_migration_species(candidate)
+        if pbdb_species:
+            return pbdb_species
+
         old_species = candidate["old_species"]
         new_genus_low = candidate["new_genus"].strip().lower()
         old_author = str(candidate.get("author") or MISSING_VAL).strip()

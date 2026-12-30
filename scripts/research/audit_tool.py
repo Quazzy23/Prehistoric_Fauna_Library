@@ -99,9 +99,10 @@ def describe_pbdb_change(key, old_record, new_record):
 def detect_non_type_migrations(lost_species, new_species):
     """
     Сопоставляет LOST и NEW текущего прогона.
-    Миграция нетипового вида = совпали автор, год и основа эпитета,
-    при этом род изменился. Если подходящих NEW несколько, предпочитаем
-    грамматически согласованную комбинацию (эпитет отличается от старого).
+    Миграция нетипового вида = совпали автор, год и основа эпитета
+    (смена рода или исправление окончания эпитета в том же роде).
+    Если подходящих NEW несколько, предпочитаем грамматически согласованную
+    комбинацию (эпитет отличается от старого).
     """
     matched_new = set()
     pairs = []
@@ -116,8 +117,10 @@ def detect_non_type_migrations(lost_species, new_species):
         for idx, new in enumerate(new_species):
             if idx in matched_new:
                 continue
-            # Переезд — это смена рода
-            if new["genus"].strip().lower() == lost["genus"].strip().lower():
+            same_genus = (
+                new["genus"].strip().lower() == lost["genus"].strip().lower()
+            )
+            if same_genus and new["species"].strip().lower() == lost_species_low:
                 continue
             if not has_valid_meta(new["author"]) or not has_valid_meta(new["year"]):
                 continue

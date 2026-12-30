@@ -53,6 +53,26 @@ PBDB_UNKNOWN_FORMATION_MARKERS = {
     "?", "unknown", "unidentified", "undetermined", "indet", "n/a", "na", "none",
     "upper", "lower", "middle", "undifferentiated", "unnamed",
 }
+FORMATION_NAME_ALIASES = {
+    "Baharîje": "Bahariya",
+    "Pawpaw": "Paw Paw",
+    "Kalazha": "Kalaza",
+    "Bayingebi": "Bayangobi",
+}
+
+_FORMATION_NAME_ALIAS_LOOKUP = {
+    alias.casefold(): canonical
+    for alias, canonical in FORMATION_NAME_ALIASES.items()
+}
+
+
+def canonical_formation_name(value):
+    if value is None:
+        return ""
+    name = " ".join(str(value).strip().split())
+    while len(name) >= 2 and name[0] == '"' and name[-1] == '"':
+        name = " ".join(name[1:-1].strip().split())
+    return _FORMATION_NAME_ALIAS_LOOKUP.get(name.casefold(), name)
 
 # СПРАВОЧНИК СТРАН (UNICODE CLDR)
 CLDR_RELEASE = "49.1.0"
@@ -156,7 +176,7 @@ HISTORY_FILE = "project_history.txt"
 STATUS_WEIGHTS = {
     'nudum': 1,
     'synonym': 2,
-    'dubious': 2,
+    'dubium': 2,
     'provisional': 3,
     'valid': 4
 }

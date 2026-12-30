@@ -96,7 +96,9 @@ def normalize_formation_name(value):
 
 
 def normalize_formation_key(name):
-    return normalize_formation_name(name).casefold()
+    return internal_config.canonical_formation_name(
+        normalize_formation_name(name)
+    ).casefold()
 
 
 def is_valid_formation_name(value):
@@ -110,6 +112,8 @@ def is_valid_formation_name(value):
 
 _unknown_formation_values = set()
 _unknown_formation_lock = threading.Lock()
+_alias_formation_values = set()
+_alias_formation_lock = threading.Lock()
 
 
 def sanitize_formation_name(value):
@@ -118,7 +122,14 @@ def sanitize_formation_name(value):
         return ""
     name = normalize_formation_name(raw)
     if is_valid_formation_name(name):
-        return name
+        canonical = internal_config.canonical_formation_name(name)
+        if canonical != name:
+            with _alias_formation_lock:
+                first_report = (name, canonical) not in _alias_formation_values
+                _alias_formation_values.add((name, canonical))
+            if first_report:
+                logger.info(f"[FORMATION_ALIAS] {name} -> {canonical}")
+        return canonical
     with _unknown_formation_lock:
         first_report = raw not in _unknown_formation_values
         _unknown_formation_values.add(raw)
@@ -463,7 +474,7 @@ def build_formation_occurrence_profiles(results):
             name = normalize_formation_name(occurrence.get("formation"))
             if not name:
                 continue
-            key = name.casefold()
+            key = normalize_formation_key(name)
             entry = raw.setdefault(key, {"max_values": [], "min_values": [], "cc": set()})
             age_max = to_float(occurrence.get("age_max"))
             age_min = to_float(occurrence.get("age_min"))
@@ -551,7 +562,6 @@ def get_formation_records_batch(names, context):
 def parse_formation_records(records):
     parsed = []
     seen = set()
-    cc_all = set()
     for record in records or []:
         if not isinstance(record, dict):
             continue
@@ -560,7 +570,6 @@ def parse_formation_records(records):
             code = code.strip().upper()
             if code:
                 codes.add(code)
-        cc_all.update(codes)
         max_ma = to_float(record.get("max_ma"))
         min_ma = to_float(record.get("min_ma"))
         if max_ma is None or min_ma is None:
@@ -571,12 +580,12 @@ def parse_formation_records(records):
             continue
         seen.add(key)
         parsed.append({"max_ma": max_ma, "min_ma": min_ma, "cc": codes})
-    return parsed, cc_all
+    return parsed
 
 
 def select_formation_records(name, parsed, profile):
     if not parsed:
-        return None, None
+        return None, None, set()
     selected = parsed
     if len(parsed) > 1 and profile and profile.get("max_ma") is not None and profile.get("min_ma") is not None:
         occ_max = profile["max_ma"]
@@ -600,7 +609,12 @@ def select_formation_records(name, parsed, profile):
                     f"{name}: [FORMATION_RECORD_PICK] {len(parsed)} records -> "
                     f"{format_age_ma_range(max(r['max_ma'] for r in selected), min(r['min_ma'] for r in selected))} Ma"
                 )
-    return max(record["max_ma"] for record in selected), min(record["min_ma"] for record in selected)
+    selected_cc = set().union(*(record["cc"] for record in selected))
+    return (
+        max(record["max_ma"] for record in selected),
+        min(record["min_ma"] for record in selected),
+        selected_cc,
+    )
 
 
 def fetch_formations_metadata(formation_names, workers, occurrence_profiles=None):
@@ -632,9 +646,9 @@ def fetch_formations_metadata(formation_names, workers, occurrence_profiles=None
     for name in sorted(formation_names, key=lambda x: x.casefold()):
         key = normalize_formation_key(name)
         records = records_by_key.get(key, [])
-        parsed, cc_codes = parse_formation_records(records)
+        parsed = parse_formation_records(records)
         profile = profiles.get(key)
-        max_ma, min_ma = select_formation_records(name, parsed, profile)
+        max_ma, min_ma, cc_codes = select_formation_records(name, parsed, profile)
         if (
             max_ma is not None
             and min_ma is not None
@@ -1154,6 +1168,11 @@ def parse_pbdb():
         invalid_formation_values = [
             log_json(value) for value in sorted(_unknown_formation_values)
         ]
+    with _alias_formation_lock:
+        alias_formation_values = [
+            f"{alias} -> {canonical}"
+            for alias, canonical in sorted(_alias_formation_values)
+        ]
     summary = (
         f"Species: {total}, found: {total - not_found_count}, fallback: {fallback_count}, "
         f"not found: {not_found_count}, occurrences: {occurrence_count}, "
@@ -1167,6 +1186,7 @@ def parse_pbdb():
         ("FORMATIONS NOT FOUND IN PBDB", missing_formations, logging.ERROR),
         ("FORMATIONS WITHOUT AGE", formations_without_age, logging.WARNING),
         ("INVALID FORMATION VALUES CLEARED", invalid_formation_values, logging.WARNING),
+        ("FORMATION ALIASES APPLIED", alias_formation_values, logging.INFO),
         (
             "STATUS COUNTS",
             [f"{status}: {count}" for status, count in sorted(status_counts.items())],

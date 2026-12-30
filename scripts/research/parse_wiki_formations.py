@@ -124,7 +124,7 @@ def normalize_formation_name(value):
     text = clean_text(value)
     while len(text) >= 2 and text[0] == '"' and text[-1] == '"':
         text = text[1:-1].strip()
-    return " ".join(text.split())
+    return internal_config.canonical_formation_name(" ".join(text.split()))
 
 
 def to_float(value):
