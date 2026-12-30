@@ -1686,15 +1686,29 @@ class TaxaTreeCrawler:
 
             # Сохранение результатов
             if rank == "SPECIES":
-                if parent_genus and (orig_name.lower() == parent_genus.lower() or parent_genus not in self.discovered_genera):
-                    self.discovered_genera.add(parent_genus)
-                    with self.log_lock:
-                        logger.info(f"GENUS: {parent_genus} ({final_url})")
-                    self.target_manifest.append({'taxon': parent_genus, 'url': final_url, 'rank': 'genus'})
+                final_page_title = title_from_url(final_url, actual_name)
+                resolved_to_parent_genus = (
+                    bool(parent_genus)
+                    and final_page_title.strip().lower() == parent_genus.strip().lower()
+                )
+                requested_genus_redirect = bool(parent_genus) and orig_name.lower() == parent_genus.lower()
+                if resolved_to_parent_genus or requested_genus_redirect:
+                    if parent_genus in self.discovered_genera:
+                        with self.log_lock:
+                            logger.warning(f"GENUS (ALREADY VISITED): {parent_genus}")
+                    else:
+                        self.discovered_genera.add(parent_genus)
+                        with self.log_lock:
+                            logger.info(f"GENUS: {parent_genus} ({final_url})")
+                        self.target_manifest.append({'taxon': parent_genus, 'url': final_url, 'rank': 'genus'})
                 else:
                     with self.log_lock:
                         logger.info(f"SPECIES: {actual_name} ({final_url})")
                     self.target_manifest.append({'taxon': actual_name, 'url': final_url, 'rank': 'species'})
+                    if parent_genus and parent_genus not in self.discovered_genera:
+                        parent_url = url_from_title(parent_genus)
+                        if parent_url and parent_url not in self.visited_urls:
+                            next_tasks.append(('LINK', parent_genus, parent_url, parent_genus))
 
             elif rank == "GENUS":
                 if actual_name in self.discovered_genera:

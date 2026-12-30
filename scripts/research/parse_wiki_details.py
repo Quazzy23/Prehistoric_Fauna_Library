@@ -1751,7 +1751,7 @@ class SpeciesDetailsExtractor:
 
         extinct_status = self.determine_extinction(raw_text_full, genus_is_extant, has_extinct_marker)
         species_part = MISSING_VAL
-        found_type_marker = ("type" in raw_text_full.lower())
+        found_type_marker = bool(re.search(r'\btype\b', raw_text_full, flags=re.IGNORECASE))
 
         scientific_tokens = extract_italic_names(name_wikitext) or extract_plain_species_name(name_wikitext)
         if scientific_tokens:
@@ -1889,7 +1889,8 @@ class SpeciesDetailsExtractor:
                 seen_species, all_results, audit_buffer, reports
             )
 
-    def add_species_to_results(self, all_results, info, clade, age, stage, source_genus):
+    def add_species_to_results(self, all_results, info, clade, age, stage, source_genus,
+                               source_priority=1):
         """Добавляет или обновляет вид."""
         if not info or not info.get('genus') or not info.get('species'):
             return "error"
@@ -1898,6 +1899,7 @@ class SpeciesDetailsExtractor:
         info['age'] = age
         info['stage'] = stage
         info['source_genus'] = source_genus
+        info['_source_priority'] = source_priority
 
         existing = next(
             (res for res in all_results
@@ -1910,14 +1912,21 @@ class SpeciesDetailsExtractor:
             all_results.append(info)
             return "added"
 
-        if info.get('age') != MISSING_VAL:
-            existing['age'] = info['age']
-        if info.get('stage') != MISSING_VAL:
-            existing['stage'] = info['stage']
-        if info.get('author') != MISSING_VAL:
-            existing['author'] = info['author']
-        if info.get('year') != MISSING_VAL:
-            existing['year'] = info['year']
+        existing_priority = existing.get('_source_priority', 0)
+        incoming_wins = source_priority >= existing_priority
+
+        for field in ('age', 'stage', 'author', 'year'):
+            incoming_value = info.get(field)
+            existing_value = existing.get(field)
+            if has_valid_meta(incoming_value):
+                if incoming_wins or not has_valid_meta(existing_value):
+                    existing[field] = incoming_value
+
+        if source_priority > existing_priority:
+            if source_genus:
+                existing['source_genus'] = source_genus
+            existing['_source_priority'] = source_priority
+
         if info.get('is_type'):
             existing['is_type'] = True
 
@@ -2080,7 +2089,7 @@ def process_single_taxon(taxon_name, page_url, initial_status, session, all_resu
         sp_status = species_extractor.determine_status(f"{sp_genus} {sp_epithet} {authority_plain}")
         if sp_status == "valid" and not explicit_authority:
             sp_status = determine_article_status(wikitext) or sp_status
-        is_type = True
+        is_type = taxon_name.strip().strip('"').lower() == display_genus.strip().strip('"').lower()
         extinct_status = species_extractor.determine_extinction(
             taxobox_wikitext, genus_is_extant, has_extinct_template(taxobox_wikitext)
         )
@@ -2094,7 +2103,9 @@ def process_single_taxon(taxon_name, page_url, initial_status, session, all_resu
             "is_type": is_type,
             "is_extant": extinct_status
         }
-        result = species_extractor.add_species_to_results(all_results, info, clade, age, stage, taxon_name)
+        result = species_extractor.add_species_to_results(
+            all_results, info, clade, age, stage, taxon_name, source_priority=2
+        )
         if result == "upgraded":
             with data_lock:
                 note = f"{sp_genus} {sp_epithet}: species metadata merged from species page"

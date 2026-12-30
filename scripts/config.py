@@ -26,7 +26,7 @@ BRIEF_CONSOLE = False
 # [1] ГЛОБАЛЬНЫЙ РЕЖИМ ИССЛЕДОВАНИЯ (THE MASTER SWITCH)
 # Выберите группу животных, с которой хотите работать.
 # Это влияет на выбор ссылок, имена таблиц в БД и структуру папок.
-RESEARCH_MODE = "dinosaurs"
+RESEARCH_MODE = "ichthyosaurs"
 
 
 # [2] ЛОГИКА СБОРА ДАННЫХ (DATA INPUT & FETCH SETTINGS)

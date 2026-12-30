@@ -850,26 +850,28 @@ def build_database():
     logging.info(f"Database saved to {DB_FILE}")
     logging.info(f"SQL queries saved to {SQL_FILE}")
 
-    if not push_database_to_hf():
-        msg = "Database built locally, but upload to Hugging Face failed"
-        logging.error(msg)
-        logging.info("--- SCRIPT END: BUILD_DB (FAILED) ---")
-        if config.BRIEF_CONSOLE:
-            print("HF upload failed")
-        else:
-            print(f"[ERROR] {msg}")
-        return False
+    # Временно отключено для анализа режима pterosaurs.
+    # if not push_database_to_hf():
+    #     msg = "Database built locally, but upload to Hugging Face failed"
+    #     logging.error(msg)
+    #     logging.info("--- SCRIPT END: BUILD_DB (FAILED) ---")
+    #     if config.BRIEF_CONSOLE:
+    #         print("HF upload failed")
+    #     else:
+    #         print(f"[ERROR] {msg}")
+    #     return False
+    logging.info("HF database upload skipped (temporarily disabled)")
 
     logging.info("--- SCRIPT END: BUILD_DB ---")
 
     if config.BRIEF_CONSOLE:
-        print(f"Database saved and pushed to HF ({total_items} records)")
+        print(f"Database saved locally ({total_items} records); HF push skipped")
     else:
         print("Import completed.")
         print(f"Imported records: species {n_species}, geochronology {n_geo}, taxonomy {n_taxo}, occurrences {imported_occ}")
         print(f"Database saved to: {DB_FILE}")
         print(f"SQL queries saved to: {SQL_FILE}")
-        print("Database pushed to Hugging Face.")
+        print("Database saved locally; Hugging Face push skipped.")
         print("Script ended: BUILD_DB")
     return True
 
