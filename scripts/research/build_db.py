@@ -33,6 +33,8 @@ MISSING_VAL = "-"
 OCCURRENCE_STATUS_VALID = "valid"
 OCCURRENCE_STATUS_CONTROVERSIAL = "controversial"
 OCCURRENCE_AGE_TOLERANCE_MA = 2.5
+FORMATION_AGE_EPS = 1e-9
+PBDB_FORMATION_MAX_RELIABLE_SPAN_MA = 50.0
 
 logging.basicConfig(
     level=logging.INFO,
@@ -96,6 +98,28 @@ def clean_formation_name(value):
 
 def normalize_formation_key(value):
     return clean_formation_name(value).casefold()
+
+
+def canonical_formation_cc(value):
+    codes = {
+        part.strip().upper()
+        for part in clean_text(value).split(",")
+        if part.strip()
+    }
+    return ",".join(sorted(codes))
+
+
+def format_ma_value(value):
+    if value is None:
+        return "-"
+    text = f"{float(value):.9f}".rstrip("0").rstrip(".")
+    return "0" if text in ("", "-0") else text
+
+
+def format_age_range(max_ma, min_ma):
+    if max_ma is None or min_ma is None:
+        return "-"
+    return f"{format_ma_value(max_ma)}-{format_ma_value(min_ma)}"
 
 
 def build_formation_age_index(formations):
@@ -423,6 +447,458 @@ def normalize_formation_record(record):
     )
 
 
+def formation_record_tuple(record):
+    max_ma, min_ma, cc, source = normalize_formation_record(record)
+    return (
+        round(max_ma, 9) if max_ma is not None else None,
+        round(min_ma, 9) if min_ma is not None else None,
+        canonical_formation_cc(cc),
+        source,
+    )
+
+
+def pbdb_formation_tuple(record):
+    max_ma = to_float_or_none(record.get("max_ma"))
+    min_ma = to_float_or_none(record.get("min_ma"))
+    if max_ma is None or min_ma is None:
+        max_ma, min_ma = None, None
+    else:
+        max_ma, min_ma = max(max_ma, min_ma), min(max_ma, min_ma)
+        max_ma, min_ma = round(max_ma, 9), round(min_ma, 9)
+    return (max_ma, min_ma, canonical_formation_cc(record.get("cc")))
+
+
+def format_formation_record(record):
+    max_ma, min_ma, cc, source = record
+    return f"{source} {format_age_range(max_ma, min_ma)} [{cc or '-'}]"
+
+
+def format_pbdb_formation_record(record):
+    max_ma, min_ma, cc = record
+    return f"pbdb {format_age_range(max_ma, min_ma)} [{cc or '-'}]"
+
+
+def load_all_formation_metadata():
+    final_by_mode = {}
+    pbdb_by_mode = {}
+    for mode in internal_config.WIKI_SETTINGS:
+        paths = mode_source_paths(mode)
+        for key, path, target in (
+            ("formations_json", paths["formations_json"], final_by_mode),
+            ("pbdb_formations_json", paths["pbdb_formations_json"], pbdb_by_mode),
+        ):
+            if not os.path.exists(path):
+                continue
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if not isinstance(loaded, dict):
+                    raise ValueError("root must be an object")
+            except Exception as e:
+                logging.warning(f"Failed to read {key} for [{mode}]: {e}")
+                continue
+            target[mode] = loaded
+            logging.info(f"Detected {len(loaded)} formation metadata records [{mode}] from {os.path.basename(path)}")
+    return final_by_mode, pbdb_by_mode
+
+
+def load_all_occurrence_table_names(cursor):
+    cursor.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+    )
+    return sorted(
+        name for (name,) in cursor.fetchall() if name.endswith("_occurrences")
+    )
+
+
+def add_formation_profile_sample(profiles, name, age_max, age_min, cc, mode):
+    if not name:
+        return
+    key = name.casefold()
+    entry = profiles.setdefault(key, {
+        "names": set(),
+        "modes": set(),
+        "max_values": [],
+        "min_values": [],
+        "cc": set(),
+        "count": 0,
+    })
+    entry["names"].add(name)
+    if mode:
+        entry["modes"].add(mode)
+    entry["count"] += 1
+    age_max_val = to_float_or_none(age_max)
+    age_min_val = to_float_or_none(age_min)
+    if age_max_val is not None and age_min_val is not None:
+        entry["max_values"].append(max(age_max_val, age_min_val))
+        entry["min_values"].append(min(age_max_val, age_min_val))
+    for code in canonical_formation_cc(cc).split(","):
+        if code:
+            entry["cc"].add(code)
+
+
+def build_formation_occurrence_profiles(cursor):
+    profiles = {}
+    for table_name in load_all_occurrence_table_names(cursor):
+        mode = table_name[: -len("_occurrences")]
+        columns = {
+            row[1]
+            for row in cursor.execute(f"PRAGMA table_info([{table_name}])").fetchall()
+        }
+        if "formation" not in columns:
+            continue
+        select_age_max = "age_max" if "age_max" in columns else "NULL"
+        select_age_min = "age_min" if "age_min" in columns else "NULL"
+        select_cc = "cc" if "cc" in columns else "NULL"
+        cursor.execute(
+            f"SELECT formation, {select_age_max}, {select_age_min}, {select_cc} "
+            f"FROM [{table_name}]"
+        )
+        for formation, age_max, age_min, cc in cursor.fetchall():
+            add_formation_profile_sample(
+                profiles,
+                clean_formation_name(formation),
+                age_max,
+                age_min,
+                cc,
+                mode,
+            )
+
+    for mode in internal_config.WIKI_SETTINGS:
+        source_path = mode_source_paths(mode)["pbdb_json"]
+        if not os.path.exists(source_path):
+            continue
+        try:
+            with open(source_path, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+        except Exception as e:
+            logging.warning(f"Failed to read occurrence profiles for [{mode}]: {e}")
+            continue
+        if not isinstance(loaded, dict):
+            logging.warning(f"Occurrence source is not a JSON object [{mode}]: {source_path}")
+            continue
+        mode_keys = set()
+        for record in loaded.values():
+            if not isinstance(record, dict):
+                continue
+            occurrences = record.get("occurrences")
+            if not isinstance(occurrences, list):
+                continue
+            for occurrence in occurrences:
+                if not isinstance(occurrence, dict):
+                    continue
+                name = clean_formation_name(occurrence.get("formation"))
+                if not name:
+                    continue
+                mode_keys.add(name.casefold())
+                add_formation_profile_sample(
+                    profiles,
+                    name,
+                    occurrence.get("age_max"),
+                    occurrence.get("age_min"),
+                    occurrence.get("cc"),
+                    mode,
+                )
+        logging.info(
+            f"Scanned occurrence profiles [{mode}]: {len(mode_keys)} formations"
+        )
+
+    result = {}
+    for key, entry in profiles.items():
+        result[key] = {
+            "name": sorted(entry["names"], key=lambda x: (x.casefold(), x))[0],
+            "modes": entry["modes"],
+            "max_ma": max(entry["max_values"]) if entry["max_values"] else None,
+            "min_ma": min(entry["min_values"]) if entry["min_values"] else None,
+            "cc": entry["cc"],
+            "count": entry["count"],
+        }
+    return result
+
+
+def index_formation_metadata(by_mode, normalizer):
+    indexed = {}
+    for mode, mapping in (by_mode or {}).items():
+        if not isinstance(mapping, dict):
+            continue
+        for raw_name, record in mapping.items():
+            if not isinstance(record, dict):
+                continue
+            name = clean_formation_name(raw_name)
+            if not name:
+                continue
+            key = name.casefold()
+            indexed.setdefault(key, {})[mode] = normalizer(record)
+    return indexed
+
+
+def resolve_global_pbdb(name, pbdb_by_mode, profile):
+    records = list(pbdb_by_mode.values())
+    valid = [
+        (record[0], record[1], {code for code in record[2].split(",") if code})
+        for record in records
+        if record[0] is not None and record[1] is not None
+    ]
+    all_cc = set().union(*(record[2].split(",") for record in records)) if records else set()
+    all_cc = {code for code in all_cc if code}
+    if not valid:
+        return None, None, ",".join(sorted(all_cc)), "pbdb_missing"
+
+    selected = list(valid)
+    decision = "pbdb_candidate"
+    if len(valid) > 1 and profile.get("max_ma") is not None and profile.get("min_ma") is not None:
+        occ_max = profile["max_ma"]
+        occ_min = profile["min_ma"]
+        occ_cc = profile.get("cc") or set()
+        candidates = [
+            record for record in valid
+            if (not record[2] or not occ_cc or (record[2] & occ_cc))
+            and record[0] >= occ_max - FORMATION_AGE_EPS
+            and record[1] <= occ_min + FORMATION_AGE_EPS
+        ]
+        if candidates:
+            min_span = min(record[0] - record[1] for record in candidates)
+            narrowed = [
+                record for record in candidates
+                if record[0] - record[1] <= min_span + FORMATION_AGE_EPS
+            ]
+            if len(narrowed) < len(valid):
+                selected = narrowed
+                decision = "pbdb_profile_narrowed"
+            else:
+                selected = narrowed
+                decision = "pbdb_union"
+        else:
+            decision = "pbdb_union"
+
+    max_ma = max(record[0] for record in selected)
+    min_ma = min(record[1] for record in selected)
+    selected_cc = set().union(*(record[2] for record in selected))
+    if (
+        profile.get("max_ma") is not None
+        and profile.get("min_ma") is not None
+        and max_ma - min_ma > PBDB_FORMATION_MAX_RELIABLE_SPAN_MA
+    ):
+        logging.warning(
+            f"{name}: [FORMATION_OCCURRENCE_FALLBACK] PBDB "
+            f"{format_age_range(max_ma, min_ma)} Ma -> occurrences "
+            f"{format_age_range(profile['max_ma'], profile['min_ma'])} Ma"
+        )
+        max_ma, min_ma = profile["max_ma"], profile["min_ma"]
+        decision = "pbdb_occurrence_fallback"
+    return max_ma, min_ma, ",".join(sorted(selected_cc)), decision
+
+
+def choose_source_interval(name, source, entries):
+    groups = {}
+    for mode, record in entries:
+        key = (round(record[0], 9), round(record[1], 9))
+        groups.setdefault(key, []).append((mode, record))
+    if len(groups) == 1:
+        first_record = next(iter(groups.values()))[0][1]
+        return first_record[0], first_record[1], False
+
+    parts = ", ".join(
+        f"{mode}={format_age_range(record[0], record[1])}"
+        for mode, record in sorted(entries, key=lambda item: item[0])
+    )
+    logging.warning(
+        f"[FORMATION_SOURCE_CONFLICT] {name} | source={source} | {parts}"
+    )
+    ordered = sorted(
+        groups.items(),
+        key=lambda item: (
+            -len(item[1]),
+            -(item[0][0] - item[0][1]),
+            -item[0][0],
+            item[0][1],
+        ),
+    )
+    chosen = ordered[0][1][0][1]
+    return chosen[0], chosen[1], True
+
+
+def resolve_global_formations(
+    occurrence_profiles,
+    final_by_mode,
+    pbdb_by_mode,
+    existing_rows=None,
+):
+    profiles = occurrence_profiles or {}
+    final_index = index_formation_metadata(final_by_mode, formation_record_tuple)
+    pbdb_index = index_formation_metadata(pbdb_by_mode, pbdb_formation_tuple)
+    existing_by_key = {}
+    for raw_name, record in (existing_rows or {}).items():
+        name = clean_formation_name(raw_name)
+        if name:
+            existing_by_key[name.casefold()] = record
+
+    stats = {
+        "shared": 0,
+        "matching": 0,
+        "final_conflicts": 0,
+        "pbdb_conflicts": 0,
+        "source_conflicts": 0,
+    }
+    resolved = {}
+    keys = sorted(
+        set(profiles) | set(final_index) | set(pbdb_index) | set(existing_by_key),
+        key=lambda key: (profiles.get(key, {}).get("name", key).casefold(), key),
+    )
+    for key in keys:
+        profile = profiles.get(key, {
+            "name": key,
+            "modes": set(),
+            "max_ma": None,
+            "min_ma": None,
+            "cc": set(),
+            "count": 0,
+        })
+        name = profile.get("name") or key
+        final_records = final_index.get(key, {})
+        pbdb_records = pbdb_index.get(key, {})
+        shared_modes = set(profile.get("modes") or set()) | set(final_records) | set(pbdb_records)
+        is_shared = len(shared_modes) > 1
+
+        final_conflict = (
+            len(final_records) > 1
+            and len(set(final_records.values())) > 1
+        )
+        pbdb_conflict = (
+            len(pbdb_records) > 1
+            and len(set(pbdb_records.values())) > 1
+        )
+        if is_shared:
+            stats["shared"] += 1
+            if len(final_records) > 1:
+                if final_conflict:
+                    stats["final_conflicts"] += 1
+                    parts = ", ".join(
+                        f"{mode}={format_formation_record(record)}"
+                        for mode, record in sorted(final_records.items())
+                    )
+                    logging.warning(f"[FORMATION_CONFLICT] {name} | {parts}")
+                else:
+                    stats["matching"] += 1
+            if pbdb_conflict:
+                stats["pbdb_conflicts"] += 1
+                parts = ", ".join(
+                    f"{mode}={format_pbdb_formation_record(record)}"
+                    for mode, record in sorted(pbdb_records.items())
+                )
+                logging.warning(f"[FORMATION_PBDB_CONFLICT] {name} | {parts}")
+
+        if not final_records and not pbdb_records:
+            record = existing_by_key.get(key, (None, None, "", "pbdb"))
+            decision = "existing_fallback"
+        else:
+            pbdb_map = dict(pbdb_records)
+            for mode, record in final_records.items():
+                if record[3] == "pbdb" and mode not in pbdb_map:
+                    pbdb_map[mode] = (record[0], record[1], record[2])
+            pbdb_metadata_present = bool(pbdb_map)
+            if pbdb_map:
+                p_max, p_min, p_cc, pbdb_decision = resolve_global_pbdb(
+                    name, pbdb_map, profile
+                )
+            else:
+                p_max, p_min, p_cc, pbdb_decision = None, None, "", "pbdb_missing"
+            if not pbdb_metadata_present and not p_cc and final_records:
+                p_cc = canonical_formation_cc(
+                    ",".join(record[2] for record in final_records.values())
+                )
+
+            wiki_entries = sorted(
+                (
+                    (mode, record)
+                    for mode, record in final_records.items()
+                    if record[3] == "wiki"
+                    and record[0] is not None
+                    and record[1] is not None
+                ),
+                key=lambda item: item[0],
+            )
+            geo_entries = sorted(
+                (
+                    (mode, record)
+                    for mode, record in final_records.items()
+                    if record[3] == "geo"
+                    and record[0] is not None
+                    and record[1] is not None
+                ),
+                key=lambda item: item[0],
+            )
+
+            if wiki_entries:
+                w_max, w_min, source_conflict = choose_source_interval(
+                    name, "wiki", wiki_entries
+                )
+                record = (round(w_max, 9), round(w_min, 9), p_cc, "wiki")
+                decision = "wiki_numeric"
+                if source_conflict:
+                    stats["source_conflicts"] += 1
+                    decision += "_source_conflict"
+            elif geo_entries:
+                g_max, g_min, source_conflict = choose_source_interval(
+                    name, "geo", geo_entries
+                )
+                if source_conflict:
+                    stats["source_conflicts"] += 1
+                if p_max is None or p_min is None:
+                    record = (round(g_max, 9), round(g_min, 9), p_cc, "geo")
+                    decision = "geo_pick"
+                else:
+                    p_within_g = (
+                        p_max <= g_max + FORMATION_AGE_EPS
+                        and p_min >= g_min - FORMATION_AGE_EPS
+                    )
+                    if p_within_g:
+                        if (
+                            abs(p_max - g_max) <= FORMATION_AGE_EPS
+                            and abs(p_min - g_min) <= FORMATION_AGE_EPS
+                        ):
+                            record = (round(g_max, 9), round(g_min, 9), p_cc, "geo")
+                            decision = "geo_confirm"
+                        else:
+                            record = (round(p_max, 9), round(p_min, 9), p_cc, "pbdb")
+                            decision = "pbdb_contained"
+                    else:
+                        overlap = max(g_min, p_min) <= min(g_max, p_max) + FORMATION_AGE_EPS
+                        record = (round(g_max, 9), round(g_min, 9), p_cc, "geo")
+                        if overlap:
+                            decision = "geo_refine"
+                        else:
+                            decision = "geo_conflict"
+                            logging.warning(
+                                f"[FORMATION_GEO_CONFLICT] {name} | "
+                                f"pbdb {format_age_range(p_max, p_min)} != "
+                                f"geo {format_age_range(g_max, g_min)} -> geo"
+                            )
+                if source_conflict:
+                    decision += "_source_conflict"
+            else:
+                record = (p_max, p_min, p_cc, "pbdb")
+                decision = pbdb_decision
+
+        resolved[name] = {
+            "max_ma": record[0],
+            "min_ma": record[1],
+            "cc": record[2],
+            "source": record[3],
+        }
+        if is_shared:
+            logging.info(
+                f"[FORMATION_RESOLVE] {name} | {format_formation_record(record)} | {decision}"
+            )
+
+    logging.info(
+        f"Formation cross-mode check: shared={stats['shared']}, "
+        f"matching={stats['matching']}, conflicts={stats['final_conflicts']}, "
+        f"pbdb_conflicts={stats['pbdb_conflicts']}, source_conflicts={stats['source_conflicts']}"
+    )
+    return resolved, stats
+
+
 def ensure_formations_schema(cursor):
     table = internal_config.TABLE_FORMATIONS
     cursor.execute(f"PRAGMA table_info([{table}])")
@@ -459,7 +935,7 @@ def ensure_formations_schema(cursor):
         logging.info(f"Removed legacy geo_ref column from table: {table}")
 
 
-def sync_formations_table(cursor, current_metadata):
+def load_existing_formation_rows(cursor):
     ensure_formations_schema(cursor)
     cursor.execute(
         f"SELECT formation, max_ma, min_ma, cc, source FROM [{internal_config.TABLE_FORMATIONS}]"
@@ -467,16 +943,27 @@ def sync_formations_table(cursor, current_metadata):
     existing_rows = {}
     for formation, max_ma, min_ma, cc, source in cursor.fetchall():
         name = clean_formation_name(formation)
-        if name:
-            source_value = str(source or "pbdb").strip().lower()
-            if source_value not in ("wiki", "geo", "pbdb"):
-                source_value = "pbdb"
-            existing_rows[name] = (
-                to_float_or_none(max_ma),
-                to_float_or_none(min_ma),
-                str(cc or "").strip(),
-                source_value,
-            )
+        if not name:
+            continue
+        source_value = str(source or "pbdb").strip().lower()
+        if source_value not in ("wiki", "geo", "pbdb"):
+            source_value = "pbdb"
+        max_ma_val = to_float_or_none(max_ma)
+        min_ma_val = to_float_or_none(min_ma)
+        existing_rows[name] = (
+            round(max_ma_val, 9) if max_ma_val is not None else None,
+            round(min_ma_val, 9) if min_ma_val is not None else None,
+            canonical_formation_cc(cc),
+            source_value,
+        )
+    return existing_rows
+
+
+def sync_formations_table(cursor, current_metadata, existing_rows=None):
+    ensure_formations_schema(cursor)
+    if existing_rows is None:
+        existing_rows = load_existing_formation_rows(cursor)
+    existing_lower = {name.casefold(): record for name, record in existing_rows.items()}
 
     metadata = {}
     for raw_name, record in (current_metadata or {}).items():
@@ -485,12 +972,7 @@ def sync_formations_table(cursor, current_metadata):
             metadata[name] = record
     metadata_lower = {name.casefold(): record for name, record in metadata.items()}
 
-    cursor.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
-    )
-    occurrence_tables = [
-        name for (name,) in cursor.fetchall() if name.endswith("_occurrences")
-    ]
+    occurrence_tables = load_all_occurrence_table_names(cursor)
     referenced = set()
     for table_name in occurrence_tables:
         cursor.execute(
@@ -513,6 +995,8 @@ def sync_formations_table(cursor, current_metadata):
             )
         elif formation in existing_rows:
             max_ma, min_ma, cc, source = existing_rows[formation]
+        elif formation.casefold() in existing_lower:
+            max_ma, min_ma, cc, source = existing_lower[formation.casefold()]
         else:
             max_ma, min_ma, cc, source = None, None, "", "pbdb"
         rows.append((formation, max_ma, min_ma, cc, source))
@@ -524,6 +1008,99 @@ def sync_formations_table(cursor, current_metadata):
         rows,
     )
     logging.info(f"Formations table: OK ({len(rows)} unique formations)")
+
+
+def refresh_occurrence_statuses(cursor, formation_ages, stage_intervals):
+    mode_stats = {}
+    for table_name in load_all_occurrence_table_names(cursor):
+        mode = table_name[: -len("_occurrences")]
+        species_table = internal_config.mode_table_names(mode)["species"]
+        occurrence_columns = {
+            row[1]
+            for row in cursor.execute(f"PRAGMA table_info([{table_name}])").fetchall()
+        }
+        species_columns = {
+            row[1]
+            for row in cursor.execute(f"PRAGMA table_info([{species_table}])").fetchall()
+        }
+        required_occ = {
+            "asset_id", "formation", "status", "age_max", "age_min", "cc",
+        }
+        required_species = {"asset_id", "age_max", "age_min", "formation", "cc"}
+        if not required_occ.issubset(occurrence_columns) or not required_species.issubset(species_columns):
+            logging.warning(
+                f"Skipping global occurrence refresh for incomplete tables [{mode}]"
+            )
+            continue
+
+        cursor.execute(
+            f"SELECT rowid, asset_id, age_max, age_min FROM [{species_table}]"
+        )
+        species_rows = cursor.fetchall()
+        species_ages = {}
+        species_assets = set()
+        for _, asset_id, age_max, age_min in species_rows:
+            asset_key = str(asset_id or "").strip()
+            species_assets.add(asset_key)
+            species_ages[asset_key] = (age_max, age_min)
+
+        cursor.execute(
+            f"SELECT rowid, asset_id, formation, cc, age_max, age_min, status "
+            f"FROM [{table_name}]"
+        )
+        occurrence_rows = cursor.fetchall()
+        forms_by_asset = {asset_id: set() for asset_id in species_assets}
+        cc_by_asset = {asset_id: set() for asset_id in species_assets}
+        controversial = 0
+        for rowid, asset_id, formation, cc, age_max, age_min, old_status in occurrence_rows:
+            asset_key = str(asset_id or "").strip()
+            species_age_max, species_age_min = species_ages.get(asset_key, (None, None))
+            formation_val = clean_formation_name(formation)
+            cc_val = clean_text(cc)
+            status = classify_occurrence(
+                species_age_max,
+                species_age_min,
+                formation_val,
+                formation_ages,
+                stage_intervals,
+                occurrence_age_max=age_max,
+                occurrence_age_min=age_min,
+            )
+            if status != old_status:
+                cursor.execute(
+                    f"UPDATE [{table_name}] SET status = ? WHERE rowid = ?",
+                    (status, rowid),
+                )
+            if status == OCCURRENCE_STATUS_CONTROVERSIAL:
+                controversial += 1
+            else:
+                if formation_val:
+                    forms_by_asset.setdefault(asset_key, set()).add(formation_val)
+                if cc_val:
+                    cc_by_asset.setdefault(asset_key, set()).add(cc_val)
+
+        for rowid, asset_id, _, _ in species_rows:
+            asset_key = str(asset_id or "").strip()
+            formations_val = ", ".join(
+                sorted(forms_by_asset.get(asset_key, set()), key=str.casefold)
+            )
+            cc_val = ", ".join(sorted(cc_by_asset.get(asset_key, set())))
+            cursor.execute(
+                f"UPDATE [{species_table}] SET formation = ?, cc = ? WHERE rowid = ?",
+                (formations_val, cc_val, rowid),
+            )
+
+        total = len(occurrence_rows)
+        mode_stats[mode] = {
+            "occurrences": total,
+            "controversial": controversial,
+        }
+        logging.info(
+            f"Occurrences table [{mode}]: OK (Imported {total} records; "
+            f"valid: {total - controversial}, controversial: {controversial})"
+        )
+    logging.info("Occurrence statuses and species formation/cc refreshed against global formations")
+    return mode_stats
 
 
 def import_geology(cursor, data_geo):
@@ -739,10 +1316,6 @@ def import_mode_tables(cursor, mode, payload, existing_occurrences, stage_interv
                 imported_controversial += 1
 
     logging.info(f"Species table [{mode}]: OK (Imported {len(data_species)} records)")
-    logging.info(
-        f"Occurrences table [{mode}]: OK (Imported {imported_occ} records; "
-        f"valid: {imported_occ - imported_controversial}, controversial: {imported_controversial})"
-    )
     return {
         "species": len(data_species),
         "taxonomy": taxonomy_count,
@@ -870,11 +1443,10 @@ def build_database(modes=None):
     try:
         data_geo = load_geo_rows()
         payloads = {}
-        merged_formations = {}
         for mode in requested_modes:
             payload = load_mode_sources(mode)
             payloads[mode] = payload
-            merged_formations.update(payload["data_formations"])
+        all_final_formations, all_pbdb_formations = load_all_formation_metadata()
     except Exception as e:
         msg = f"Failed to read source files: {e}"
         print(f"[ERROR] {msg}")
@@ -945,14 +1517,41 @@ def build_database(modes=None):
                 existing_by_mode[mode],
                 stage_intervals,
             )
+
+        existing_formation_rows = load_existing_formation_rows(cursor)
+        occurrence_profiles = build_formation_occurrence_profiles(cursor)
+        resolved_formations, formation_stats = resolve_global_formations(
+            occurrence_profiles,
+            all_final_formations,
+            all_pbdb_formations,
+            existing_formation_rows,
+        )
+        sync_formations_table(
+            cursor,
+            resolved_formations,
+            existing_rows=existing_formation_rows,
+        )
+        formation_ages = build_formation_age_index(resolved_formations)
+        refreshed_stats = refresh_occurrence_statuses(
+            cursor, formation_ages, stage_intervals
+        )
+        for mode in requested_modes:
+            st = mode_stats[mode]
+            refreshed = refreshed_stats.get(mode)
+            if refreshed:
+                st["occurrences"] = refreshed["occurrences"]
+                st["controversial"] = refreshed["controversial"]
             if not config.BRIEF_CONSOLE:
-                st = mode_stats[mode]
                 print(
                     f"Mode [{mode}]: species {st['species']}, taxonomy {st['taxonomy']}, "
                     f"occurrences {st['occurrences']}"
                 )
-
-        sync_formations_table(cursor, merged_formations)
+        if not config.BRIEF_CONSOLE:
+            print(
+                f"Formations cross-mode: shared {formation_stats['shared']}, "
+                f"conflicts {formation_stats['final_conflicts']}, "
+                f"PBDB conflicts {formation_stats['pbdb_conflicts']}"
+            )
         conn.commit()
 
         integrity = cursor.execute("PRAGMA integrity_check").fetchone()

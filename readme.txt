@@ -106,7 +106,12 @@ PFL — научный ETL-пайплайн и DAM-система для 3D-ре
    Только если все запрошенные режимы успешны, в конце один раз запускается:
    build_db.py --all — database/prehistoric_library.sqlite,
        database/sql/queries.sql (находки из pbdb_fauna.json с age_max/age_min;
-       статусы valid/controversial по formations.json: пересечение, допуск
+       глобальная formations собирается по находкам и метаданным всех режимов,
+       пересечения формаций между режимами проверяются явно с логами
+       [FORMATION_CONFLICT] / [FORMATION_PBDB_CONFLICT] /
+       [FORMATION_SOURCE_CONFLICT], приоритет источников wiki/geo/pbdb
+       сохраняется; статусы valid/controversial и агрегаты видов
+       пересчитываются по итоговой formations: пересечение, допуск
        2,5 млн лет или общий ярус). Сборка идёт атомарно через временную БД;
        при ошибке или сбое режима прежняя БД остаётся нетронутой.
        После успешной сборки SQLite выгружается в HF-репозиторий БД
