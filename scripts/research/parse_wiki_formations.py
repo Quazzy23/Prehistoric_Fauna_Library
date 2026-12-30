@@ -26,7 +26,7 @@ GEO_CSV = os.path.join(BASE_DIR, internal_config.GEOCHRONOLOGY_REF_CSV)
 CLDR_TERRITORIES_FILE = os.path.join(BASE_DIR, internal_config.CLDR_TERRITORIES_JSON)
 OUTPUT_FILE = os.path.join(BASE_DIR, internal_config.FORMATIONS_JSON)
 
-LOG_FILE = os.path.join(internal_config.LOGS_DIR, "parse_wiki_formations.log")
+LOG_FILE = os.path.join(internal_config.MODE_LOGS_DIR, "parse_wiki_formations.log")
 os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
 
 BASE_WIKI_URL = internal_config.BASE_WIKI_URL
@@ -122,7 +122,7 @@ def clean_text(value):
 
 def normalize_formation_name(value):
     text = clean_text(value)
-    while len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+    while len(text) >= 2 and text[0] in ("'", '"') and text[-1] == text[0]:
         text = text[1:-1].strip()
     return internal_config.canonical_formation_name(" ".join(text.split()))
 
@@ -292,6 +292,8 @@ def wikitext_to_text(text):
                 output.append(wikitext_to_text(positional[-1] if positional else ""))
             elif name in ("coord", "location map+", "location map~", "convert", "r", "ref", "sfn", "efn", "notelist"):
                 pass
+            elif name in ("fossil range", "fossilrange", "geological range") and positional:
+                output.append(" ".join(wikitext_to_text(arg) for arg in positional))
             elif positional:
                 output.append(wikitext_to_text(positional[0]))
             elif "text" in named_l:

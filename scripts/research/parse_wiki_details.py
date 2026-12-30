@@ -30,7 +30,7 @@ GEO_REF_CSV = os.path.join(BASE_DIR, internal_config.GEOCHRONOLOGY_REF_CSV)
 
 MIGRATIONS_FILE = os.path.join(BASE_DIR, internal_config.MIGRATIONS_FILE)
 
-LOG_FILE = os.path.join(internal_config.LOGS_DIR, "parse_wiki_details.log")
+LOG_FILE = os.path.join(internal_config.MODE_LOGS_DIR, "parse_wiki_details.log")
 os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
 
 BUFFER_LOGS = True
@@ -1743,7 +1743,7 @@ class SpeciesDetailsExtractor:
 
     def extract_species_from_item(self, name_wikitext, true_genus, header_says_type,
                                   genus_is_extant, authority_wikitext=None,
-                                  has_extinct_marker=False):
+                                  has_extinct_marker=False, allow_type_marker=True):
         """Извлекает данные одного вида из викитекста."""
         name_plain = wikitext_to_text(name_wikitext)
         authority_plain = wikitext_to_text(authority_wikitext) if authority_wikitext is not None else ""
@@ -1751,7 +1751,9 @@ class SpeciesDetailsExtractor:
 
         extinct_status = self.determine_extinction(raw_text_full, genus_is_extant, has_extinct_marker)
         species_part = MISSING_VAL
-        found_type_marker = bool(re.search(r'\btype\b', raw_text_full, flags=re.IGNORECASE))
+        found_type_marker = allow_type_marker and bool(
+            re.search(r'\btype\b', raw_text_full, flags=re.IGNORECASE)
+        )
 
         scientific_tokens = extract_italic_names(name_wikitext) or extract_plain_species_name(name_wikitext)
         if scientific_tokens:
@@ -1813,6 +1815,7 @@ class SpeciesDetailsExtractor:
         items = []
 
         type_species = params.get("type_species", "").strip()
+        allow_type_marker = not bool(type_species)
         if type_species:
             type_authority = params.get("type_species_authority", "").strip()
             items.append({
@@ -1840,7 +1843,8 @@ class SpeciesDetailsExtractor:
                     basionym_info = self.extract_species_from_item(
                         item["name"], true_genus, header_says_type, genus_is_extant,
                         authority_wikitext=item["authority"],
-                        has_extinct_marker=item.get("has_extinct", False)
+                        has_extinct_marker=item.get("has_extinct", False),
+                        allow_type_marker=allow_type_marker
                     )
                     pending_migrations.append({"candidate": candidate, "info": basionym_info})
                     logging.warning(
@@ -1852,7 +1856,8 @@ class SpeciesDetailsExtractor:
             info = self.extract_species_from_item(
                 item["name"], true_genus, header_says_type, genus_is_extant,
                 authority_wikitext=item["authority"],
-                has_extinct_marker=item.get("has_extinct", False)
+                has_extinct_marker=item.get("has_extinct", False),
+                allow_type_marker=allow_type_marker
             )
             if not info:
                 continue

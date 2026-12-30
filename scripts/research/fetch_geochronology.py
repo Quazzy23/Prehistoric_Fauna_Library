@@ -376,14 +376,16 @@ def fetch_geochronology():
     return True
 
 def save_geodata_to_csv(results, filename):
-    """Сохраняет геохронологию в CSV."""
+    """Сохраняет геохронологию в CSV атомарно."""
     keys = ["eon", "era", "period", "epoch", "stage", "start_ma", "uncertainty"]
+    tmp_path = f"{filename}.tmp"
     try:
         os.makedirs(os.path.dirname(filename), exist_ok=True)
-        with open(filename, 'w', newline='', encoding='utf-8-sig') as f:
+        with open(tmp_path, 'w', newline='', encoding='utf-8-sig') as f:
             writer = csv.DictWriter(f, fieldnames=keys, delimiter=';')
             writer.writeheader()
             writer.writerows(results)
+        os.replace(tmp_path, filename)
         
         path_msg = f"Geochronology ref saved to {os.path.abspath(filename)}"
         if not config.BRIEF_CONSOLE:
@@ -391,6 +393,11 @@ def save_geodata_to_csv(results, filename):
         logging.info(path_msg)
         return True
     except Exception as e:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
         err_msg = f"FILES: ERROR (CSV export failed: {e})"
         logging.error(err_msg)
         print(f"[ERROR] {err_msg}")

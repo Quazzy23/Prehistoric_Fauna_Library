@@ -6,7 +6,7 @@ import shutil
 import tarfile
 import tempfile
 import hashlib
-import config
+import internal_config
 import local_settings
 
 try:
@@ -15,7 +15,7 @@ except ImportError:
     Image = None
 
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-MOCK_STORAGE_DIR = os.path.join(BASE_DIR, "storage_mock", config.RESEARCH_MODE)
+MOCK_STORAGE_DIR = os.path.join(BASE_DIR, "storage_mock", internal_config.ACTIVE_MODE)
 ARCHIVED_DIR_NAME = "_archived"
 
 # Глушим tqdm-прогрессбары и служебный шум huggingface_hub
@@ -130,7 +130,7 @@ def export_preview_webp(local_model_dir, webp_out_path):
 def _hf_repo_paths(asset_id, genus, archived=False):
     """Repo-relative пути в HF dataset: <mode>/[_archived/]<Genus>/<asset>.tar.zst и .webp."""
     genus_dir = f"{ARCHIVED_DIR_NAME}/{genus}" if archived else genus
-    rel = f"{config.RESEARCH_MODE}/{genus_dir}/{asset_id}"
+    rel = f"{internal_config.ACTIVE_MODE}/{genus_dir}/{asset_id}"
     return f"{rel}.tar.zst", f"{rel}.webp"
 
 
@@ -357,7 +357,7 @@ def _hf_move_file(src_rel, dst_rel, tmp_dir):
 # ============================ LOCAL MODELS HELPERS ============================
 
 def _models_root():
-    return os.path.join(BASE_DIR, "models", config.RESEARCH_MODE)
+    return os.path.join(BASE_DIR, "models", internal_config.ACTIVE_MODE)
 
 
 def _asset_species(asset_id):
@@ -445,7 +445,7 @@ def list_asset_keys(archived=False):
         except Exception:
             return keys
 
-        prefix = f"{config.RESEARCH_MODE}/" + (f"{ARCHIVED_DIR_NAME}/" if archived else "")
+        prefix = f"{internal_config.ACTIVE_MODE}/" + (f"{ARCHIVED_DIR_NAME}/" if archived else "")
         for rel_path in files:
             if not rel_path.startswith(prefix):
                 continue

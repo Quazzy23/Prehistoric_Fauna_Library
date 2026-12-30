@@ -48,7 +48,9 @@ PFL — научный ETL-пайплайн и DAM-система для 3D-ре
 
 5. НАСТРОЙКИ ИССЛЕДОВАНИЯ
    scripts/config.py (пользовательские настройки):
-   - RESEARCH_MODE      — группа: "dinosaurs", "pterosaurs" и т.д.
+   - RESEARCH_MODE      — список групп, например:
+                          ["dinosaurs", "pterosaurs", "ichthyosaurs"];
+                          можно одну строку: "ichthyosaurs"
    - USE_CUSTOM_LIST    — True: только custom_lists/<CUSTOM_LIST_NAME>,
                           False: полный обход Википедии
    - CUSTOM_LIST_NAME   — имя тестового списка (taxon;url)
@@ -61,20 +63,28 @@ PFL — научный ETL-пайплайн и DAM-система для 3D-ре
 ------------------------------------------------------------------------
 ЗАПУСК RESEARCH-ПАЙПЛАЙНА
 ------------------------------------------------------------------------
-   python scripts/pipeline_research.py
+   python scripts/pipeline_research.py --modes dinosaurs pterosaurs ichthyosaurs
 
-Шаги пайплайна:
+Без --modes пайплайн проходит все режимы из списка RESEARCH_MODE
+в scripts/config.py. --modes перекрывает этот список.
+
+Порядок:
+   Сначала один раз общие справочники:
+   - fetch_geochronology.py   -> research_data/_shared/sources/geochronology_ref.csv
+   - fetch_cldr_territories.py -> research_data/_shared/sources/cldr_territories_en.json
+   Если общий скрипт не смог обновиться, но прошлый файл есть, пайплайн
+   продолжает с ним и пишет предупреждение.
+
+   Затем для каждого режима последовательно:
    1. fetch_taxa_list.py     — sources/wiki_target_pages.csv
-   2. fetch_geochronology.py — sources/geochronology_ref.csv
-   3. fetch_cldr_territories.py — sources/cldr_territories_en.json
-   4. parse_wiki_details.py  — parsed/wiki_fauna_raw.csv,
+   2. parse_wiki_details.py  — parsed/wiki_fauna_raw.csv,
                                parsed/wiki_taxonomy_tree.csv (эпитет типового
                                вида при миграции уточняется по PBDB,
                                known_migrations.json обновляется)
-   5. sync_geostages.py      — tables/wiki_fauna_synced.csv (ярусы; возраст
+   3. sync_geostages.py      — tables/wiki_fauna_synced.csv (ярусы; возраст
                                в числовых age_max/age_min, пустые даты —
                                границами stage)
-   6. parse_pbdb.py          — tables/pbdb_fauna.json (статус, тип, находки PBDB;
+   4. parse_pbdb.py          — tables/pbdb_fauna.json (статус, тип, находки PBDB;
                                у находок age_max/age_min из PBDB max_ma/min_ma;
                                pbdb_age_ma остаётся только в сыром JSON;
                                некорректные formation очищаются до пустой строки;
@@ -82,32 +92,43 @@ PFL — научный ETL-пайплайн и DAM-система для 3D-ре
                                сводятся к каноническому названию),
                                tables/pbdb_formations.json (валидные формации:
                                max_ma, min_ma, cc); полный лог — parse_pbdb.log
-   7. parse_wiki_formations.py — tables/formations.json (даты формаций:
+   5. parse_wiki_formations.py — tables/formations.json (даты формаций:
                                max_ma, min_ma, cc, source = wiki/geo/pbdb);
                                лог — parse_wiki_formations.log
-   8. audit_tool.py          — project_history.txt, deleted_registry.json,
+   6. audit_tool.py          — project_history.txt, deleted_registry.json,
                                known_migrations.json; сравнение Wikipedia + PBDB
                                (статус, тип; миграции со сменой рода или
                                исправлением окончания эпитета)
-   9. build_catalog.py       — catalog/<mode>.json (мастер-каталог: карточка
+   7. build_catalog.py       — catalog/<mode>.json (мастер-каталог: карточка
                                вида без находок)
-  10. build_db.py            — database/prehistoric_library.sqlite,
-                               database/sql/queries.sql (находки из pbdb_fauna.json
-                               с age_max/age_min; статусы valid/controversial
-                               по formations.json: пересечение, допуск 2,5 млн лет
-                               или общий ярус); загрузка SQLite в публичный
-                               HF-репозиторий БД (HF_DB_REPO_ID) по пути
-                               database/prehistoric_library.sqlite
+
+   Сбой режима останавливает только его; остальные режимы продолжаются.
+   Только если все запрошенные режимы успешны, в конце один раз запускается:
+   build_db.py --all — database/prehistoric_library.sqlite,
+       database/sql/queries.sql (находки из pbdb_fauna.json с age_max/age_min;
+       статусы valid/controversial по formations.json: пересечение, допуск
+       2,5 млн лет или общий ярус). Сборка идёт атомарно через временную БД;
+       при ошибке или сбое режима прежняя БД остаётся нетронутой.
+       После успешной сборки SQLite выгружается в HF-репозиторий БД
+       (HF_DB_REPO_ID); ошибка выгрузки делает шаг неуспешным.
 
 РЕЗУЛЬТАТ:
    - catalog/<mode>.json                 — мастер-каталог (истина по видам)
-   - research_data/<mode>/sources/       — внешние списки и справочники
+   - research_data/_shared/sources/      — общие geochronology_ref.csv и
+                                           cldr_territories_en.json
+   - research_data/<mode>/sources/       — списки целевых страниц режима
    - research_data/<mode>/parsed/        — первичные результаты парсинга
    - research_data/<mode>/tables/        — синхронизированные research-таблицы
                                            и pbdb_fauna.json
    - database/prehistoric_library.sqlite — производная SQL-проекция
-     (таблицы группы <mode>_species, <mode>_taxonomy, <mode>_occurrences
+     (таблицы групп <mode>_species, <mode>_taxonomy, <mode>_occurrences
      и общие для всех групп formations, geological_time)
+   - логи: %LOCALAPPDATA%\PFL_Library\logs\
+     (общие скрипты — в корне, порежимные — в logs/<mode>/)
+
+Повторный запуск после сбоя: можно передать только упавший режим, например
+   python scripts/pipeline_research.py --modes dinosaurs
+После его успеха build_db.py --all пересоберёт БД по всем доступным режимам.
 
 ------------------------------------------------------------------------
 ЗАПУСК PFL (DAM)
@@ -152,7 +173,8 @@ scripts/production/storage_transport.py:
    python scripts/maintenance/reset_system.py
 
 Опции:
-   r — research_data/, таблицы БД и логи (каталог НЕ трогает)
+   r — research_data/ (включая _shared/), таблицы БД и логи (каталог НЕ трогает;
+       при очистке одного режима удаляются только его таблицы и logs/<mode>/)
    c — catalog/<mode>.json (пустая папка catalog/ удаляется)
    m — модели (Junction models/ сохраняется)
    h — project_history.txt

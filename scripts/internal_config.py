@@ -24,7 +24,12 @@ import config
 # ========================================================================
 
 # ПУТЬ К ЛОГАМ (Вынос за пределы репозитория в системное хранилище Windows)
+# Общие скрипты пишут в корень LOGS_DIR, порежимные — в LOGS_DIR/<mode>.
 LOGS_DIR = os.path.join(os.getenv('LOCALAPPDATA', ''), 'PFL_Library', 'logs')
+
+
+def mode_logs_dir(mode):
+    return os.path.join(LOGS_DIR, mode)
 
 # БАЗОВЫЕ URL ВИКИПЕДИИ
 BASE_WIKI_URL = "https://en.wikipedia.org"
@@ -58,6 +63,7 @@ FORMATION_NAME_ALIASES = {
     "Pawpaw": "Paw Paw",
     "Kalazha": "Kalaza",
     "Bayingebi": "Bayangobi",
+    "Pedee": "Peedee",
 }
 
 _FORMATION_NAME_ALIAS_LOOKUP = {
@@ -70,7 +76,7 @@ def canonical_formation_name(value):
     if value is None:
         return ""
     name = " ".join(str(value).strip().split())
-    while len(name) >= 2 and name[0] == '"' and name[-1] == '"':
+    while len(name) >= 2 and name[0] in ("'", '"') and name[-1] == name[0]:
         name = " ".join(name[1:-1].strip().split())
     return _FORMATION_NAME_ALIAS_LOOKUP.get(name.casefold(), name)
 
@@ -169,6 +175,12 @@ CUSTOM_LISTS_DIR = "custom_lists"
 RESEARCH_DATA_DIR = "research_data"
 CATALOG_DIR = "catalog"
 
+# Общие справочники для всех режимов (не зависят от RESEARCH_MODE)
+SHARED_DATA_DIR = os.path.join(RESEARCH_DATA_DIR, "_shared")
+SHARED_SOURCES_DIR = os.path.join(SHARED_DATA_DIR, "sources")
+GEOCHRONOLOGY_REF_CSV = os.path.join(SHARED_SOURCES_DIR, "geochronology_ref.csv")
+CLDR_TERRITORIES_JSON = os.path.join(SHARED_SOURCES_DIR, "cldr_territories_en.json")
+
 HISTORY_FILE = "project_history.txt"
 
 # НАУЧНАЯ ИЕРАРХИЯ СТАТУСОВ (SCIENTIFIC WEIGHTS)
@@ -184,7 +196,9 @@ STATUS_WEIGHTS = {
 
 def build_mode_values(mode):
     """Считает производные URL/таблицы/пути для выбранного RESEARCH_MODE."""
-    current = WIKI_SETTINGS.get(mode, WIKI_SETTINGS["dinosaurs"])
+    current = WIKI_SETTINGS.get(mode)
+    if current is None:
+        raise ValueError(f"Unknown research mode: {mode}")
 
     start_url = f"{BASE_WIKI_URL}/wiki/{current['start_article']}"
 
@@ -213,8 +227,9 @@ def build_mode_values(mode):
         # sources/ — внешние списки и справочники
         "SOURCES_DIR": sources_dir,
         "TARGET_PAGES_CSV": os.path.join(sources_dir, "wiki_target_pages.csv"),
-        "GEOCHRONOLOGY_REF_CSV": os.path.join(sources_dir, "geochronology_ref.csv"),
-        "CLDR_TERRITORIES_JSON": os.path.join(sources_dir, "cldr_territories_en.json"),
+        "GEOCHRONOLOGY_REF_CSV": GEOCHRONOLOGY_REF_CSV,
+        "CLDR_TERRITORIES_JSON": CLDR_TERRITORIES_JSON,
+        "MODE_LOGS_DIR": mode_logs_dir(mode),
         # parsed/ — первичные результаты парсинга
         "PARSED_DIR": parsed_dir,
         "WIKI_FAUNA_RAW_CSV": os.path.join(parsed_dir, "wiki_fauna_raw.csv"),
@@ -233,8 +248,49 @@ def build_mode_values(mode):
     }
 
 
-# Применяем производные значения под текущий режим из config.py
-_mode_values = build_mode_values(config.RESEARCH_MODE)
+def normalize_research_modes(raw_values):
+    """Нормализует строку, список или кортеж режимов в уникальный список."""
+    if raw_values is None:
+        items = []
+    elif isinstance(raw_values, str):
+        items = [raw_values]
+    elif isinstance(raw_values, (list, tuple, set)):
+        items = list(raw_values)
+    else:
+        items = [raw_values]
+
+    modes = []
+    for raw in items:
+        for part in str(raw).split(","):
+            mode = part.strip().lower()
+            if mode and mode not in modes:
+                modes.append(mode)
+    return modes
+
+
+def configured_modes():
+    """Список режимов из config.RESEARCH_MODE."""
+    return normalize_research_modes(getattr(config, "RESEARCH_MODE", ""))
+
+
+def resolve_active_mode():
+    """Активный режим: PFL_RESEARCH_MODE (дочерний процесс) или первый из config.RESEARCH_MODE."""
+    env_mode = os.environ.get("PFL_RESEARCH_MODE", "").strip().lower()
+    if env_mode:
+        mode = env_mode
+    else:
+        modes = configured_modes()
+        if not modes:
+            raise ValueError("RESEARCH_MODE is empty")
+        mode = modes[0]
+    if mode not in WIKI_SETTINGS:
+        raise ValueError(f"Unknown research mode: {mode}")
+    return mode
+
+
+# Применяем производные значения под активный режим
+ACTIVE_MODE = resolve_active_mode()
+_mode_values = build_mode_values(ACTIVE_MODE)
 
 WIKI_START_URL = _mode_values["WIKI_START_URL"]
 WIKI_STOP_URL = _mode_values["WIKI_STOP_URL"]
@@ -259,6 +315,7 @@ SNAPSHOTS_DIR = _mode_values["SNAPSHOTS_DIR"]
 MASTER_CATALOG = _mode_values["MASTER_CATALOG"]
 DELETED_REGISTRY = _mode_values["DELETED_REGISTRY"]
 MIGRATIONS_FILE = _mode_values["MIGRATIONS_FILE"]
+MODE_LOGS_DIR = _mode_values["MODE_LOGS_DIR"]
 
 
 # ========================================================================

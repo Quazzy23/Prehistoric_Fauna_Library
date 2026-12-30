@@ -17,7 +17,7 @@ SOURCE_CSV = os.path.join(BASE_DIR, internal_config.WIKI_FAUNA_RAW_CSV)
 SYNCED_CSV = os.path.join(BASE_DIR, internal_config.WIKI_FAUNA_SYNCED_CSV)
 
 # Настройка логов
-LOG_FILE = os.path.join(internal_config.LOGS_DIR, "sync_geostages.log")
+LOG_FILE = os.path.join(internal_config.MODE_LOGS_DIR, "sync_geostages.log")
 os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
 
 MISSING_VAL = "-"

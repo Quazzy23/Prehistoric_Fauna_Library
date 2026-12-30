@@ -24,7 +24,7 @@ HISTORY_FILE = os.path.join(BASE_DIR, internal_config.HISTORY_FILE)
 MIGRATIONS_FILE = os.path.join(BASE_DIR, internal_config.MIGRATIONS_FILE)
 
 # Настройка логов (Берем путь строго из config.py)
-LOG_FILE = os.path.join(internal_config.LOGS_DIR, "audit_tool.log")
+LOG_FILE = os.path.join(internal_config.MODE_LOGS_DIR, "audit_tool.log")
 os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
 
 # Настройка лога
@@ -467,7 +467,7 @@ def run_final_audit():
     # [6] ЗАПИСЬ В ИСТОРИЮ
     all_changes_count = sum(len(v) for v in report.values())
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    mode_str = config.RESEARCH_MODE.upper()
+    mode_str = internal_config.ACTIVE_MODE.upper()
     header = f"\n=== SESSION: {ts} | Mode: {mode_str} | Source: {source_name} ===\n"
 
     if is_first_run:

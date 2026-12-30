@@ -19,7 +19,7 @@ PBDB_DATA_PATH = os.path.join(BASE_DIR, internal_config.PBDB_FAUNA_JSON)
 CATALOG_PATH = os.path.join(BASE_DIR, internal_config.MASTER_CATALOG)
 MIGRATIONS_FILE = os.path.join(BASE_DIR, internal_config.MIGRATIONS_FILE)
 
-LOG_FILE = os.path.join(internal_config.LOGS_DIR, "build_catalog.log")
+LOG_FILE = os.path.join(internal_config.MODE_LOGS_DIR, "build_catalog.log")
 os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
 
 
@@ -252,7 +252,7 @@ def build_catalog():
     else:
         print("Starting script: BUILD_CATALOG")
 
-    logger.info(f"Mode: {config.RESEARCH_MODE}")
+    logger.info(f"Mode: {internal_config.ACTIVE_MODE}")
 
     if not os.path.exists(INPUT_CSV):
         msg = f"Research CSV not found: {INPUT_CSV}"

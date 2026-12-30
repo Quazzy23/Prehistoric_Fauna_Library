@@ -32,7 +32,7 @@ BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 TARGET_PAGES_CSV = os.path.join(BASE_DIR, internal_config.TARGET_PAGES_CSV)
 CUSTOM_LIST_PATH = os.path.join(BASE_DIR, internal_config.CUSTOM_LISTS_DIR, config.CUSTOM_LIST_NAME)
 
-LOG_FILE = os.path.join(internal_config.LOGS_DIR, "fetch_taxa_list.log")
+LOG_FILE = os.path.join(internal_config.MODE_LOGS_DIR, "fetch_taxa_list.log")
 os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
 
 logger = logging.getLogger("fetch_taxa_list")
@@ -1856,7 +1856,7 @@ class TaxaTreeCrawler:
             print("Starting script: FETCH_TAXA_LIST")
 
         logger.info("--- SCRIPT START: FETCH_TAXA_LIST ---")
-        logger.info(f"Research Mode: {config.RESEARCH_MODE}")
+        logger.info(f"Research Mode: {internal_config.ACTIVE_MODE}")
         logger.info(f"Start URL: {self.start_url}")
         if isinstance(self.stop_url, (list, tuple)):
             logger.info(f"Stop URLs: {', '.join(self.stop_url)}")

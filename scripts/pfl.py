@@ -12,13 +12,12 @@ import customtkinter as ctk
 from tkinter import messagebox, ttk, filedialog
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
-import config
 import internal_config
 import local_settings
 from production import storage_transport, asset_validator
 
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-MODELS_ROOT = os.path.join(BASE_DIR, "models", config.RESEARCH_MODE)
+MODELS_ROOT = os.path.join(BASE_DIR, "models", internal_config.ACTIVE_MODE)
 CATALOG_PATH = os.path.join(BASE_DIR, internal_config.MASTER_CATALOG)
 
 ctk.set_appearance_mode("Dark")
@@ -753,7 +752,7 @@ class PFLApp(ctk.CTk):
         ok, msg = storage_transport.pull_asset(self.selected_item['asset_id'], genus, target_dir)
         if not ok:
             messagebox.showwarning("Pull Warning", msg)
-        self.log(f"[+] Claimed '{name}'. {msg} -> models/{config.RESEARCH_MODE}/{genus}/{full_name}/")
+        self.log(f"[+] Claimed '{name}'. {msg} -> models/{internal_config.ACTIVE_MODE}/{genus}/{full_name}/")
         self.refresh_list()
         self.select_item(self.selected_item)
 
@@ -772,7 +771,7 @@ class PFLApp(ctk.CTk):
 
         if not messagebox.askyesno(
             "Confirm Release",
-            f"Release '{full_name}' back to free?\nLocal folder 'models/{config.RESEARCH_MODE}/{genus}/{full_name}' will be removed."
+            f"Release '{full_name}' back to free?\nLocal folder 'models/{internal_config.ACTIVE_MODE}/{genus}/{full_name}' will be removed."
         ):
             return
 

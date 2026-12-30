@@ -6,7 +6,7 @@ sys.dont_write_bytecode = True
 # PREHISTORIC FAUNA LIBRARY (PFL)
 # USER CONFIG — ПОЛЬЗОВАТЕЛЬСКИЕ НАСТРОЙКИ
 #
-# Этот файл — «простой настройщик»: режим, список, BRIEF_CONSOLE.
+# Этот файл — «простой настройщик»: режимы, список, BRIEF_CONSOLE.
 # Ничего внутреннего здесь нет.
 #
 # Внутренние константы (пути, таблицы, таксономические узлы, веса статусов),
@@ -23,10 +23,12 @@ sys.dont_write_bytecode = True
 BRIEF_CONSOLE = False
 
 
-# [1] ГЛОБАЛЬНЫЙ РЕЖИМ ИССЛЕДОВАНИЯ (THE MASTER SWITCH)
-# Выберите группу животных, с которой хотите работать.
-# Это влияет на выбор ссылок, имена таблиц в БД и структуру папок.
-RESEARCH_MODE = "ichthyosaurs"
+# [1] ГЛОБАЛЬНЫЕ РЕЖИМЫ ИССЛЕДОВАНИЯ (THE MASTER SWITCH)
+# Укажите список групп животных для research-пайплайна.
+# Пайплайн пройдёт по ним последовательно. Первый режим в списке
+# используется как активный для одиночных скриптов и production-блока.
+# Одиночная строка тоже поддерживается: RESEARCH_MODE = "ichthyosaurs".
+RESEARCH_MODE = ["dinosaurs", "pterosaurs", "ichthyosaurs", "sauropterygians", "mosasaurs"]
 
 
 # [2] ЛОГИКА СБОРА ДАННЫХ (DATA INPUT & FETCH SETTINGS)

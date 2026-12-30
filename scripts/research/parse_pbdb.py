@@ -23,7 +23,7 @@ MIGRATIONS_FILE = os.path.join(BASE_DIR, internal_config.MIGRATIONS_FILE)
 OUTPUT_FILE = os.path.join(BASE_DIR, internal_config.PBDB_FAUNA_JSON)
 FORMATIONS_FILE = os.path.join(BASE_DIR, internal_config.PBDB_FORMATIONS_JSON)
 
-LOG_FILE = os.path.join(internal_config.LOGS_DIR, "parse_pbdb.log")
+LOG_FILE = os.path.join(internal_config.MODE_LOGS_DIR, "parse_pbdb.log")
 os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
 
 PBDB_API_URL = internal_config.PBDB_API_URL.rstrip("/")
@@ -90,7 +90,7 @@ def clean_text(value):
 
 def normalize_formation_name(value):
     text = clean_text(value)
-    while len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+    while len(text) >= 2 and text[0] in ("'", '"') and text[-1] == text[0]:
         text = text[1:-1].strip()
     return " ".join(text.split())
 

@@ -63,17 +63,53 @@ def silent_delete(path):
         print(f"error: {rel} ({e})")
         return False
 
-def clean_logs():
+def _remove_empty_log_dirs(root):
+    if not os.path.isdir(root):
+        return
+    for dirpath, dirnames, filenames in os.walk(root, topdown=False):
+        if os.path.abspath(dirpath) == os.path.abspath(root):
+            continue
+        try:
+            if not os.listdir(dirpath):
+                os.rmdir(dirpath)
+        except OSError:
+            pass
+
+
+def clean_logs(target_mode=None):
     if not os.path.exists(LOGS_DIR):
         return
-    log_files = [f for f in os.listdir(LOGS_DIR) if f.endswith('.log')]
-    for f in log_files:
-        p = os.path.join(LOGS_DIR, f)
-        try:
-            os.remove(p)
-            print(f"removed: logs\\{f}")
-        except Exception as e:
-            print(f"error: logs\\{f} ({e})")
+
+    if target_mode and target_mode != "all":
+        roots = [os.path.join(LOGS_DIR, target_mode)]
+    else:
+        roots = [LOGS_DIR]
+
+    for root in roots:
+        if not os.path.exists(root):
+            continue
+        for dirpath, _dirnames, filenames in os.walk(root):
+            for filename in filenames:
+                if not filename.lower().endswith(".log"):
+                    continue
+                path = os.path.join(dirpath, filename)
+                rel = os.path.relpath(path, os.path.dirname(LOGS_DIR)).replace("/", "\\")
+                try:
+                    os.remove(path)
+                    print(f"removed: {rel}")
+                except Exception as e:
+                    print(f"error: {rel} ({e})")
+
+    if target_mode and target_mode != "all":
+        target_root = os.path.join(LOGS_DIR, target_mode)
+        _remove_empty_log_dirs(target_root)
+        if os.path.isdir(target_root) and not os.listdir(target_root):
+            try:
+                os.rmdir(target_root)
+            except OSError:
+                pass
+    else:
+        _remove_empty_log_dirs(LOGS_DIR)
 
 def clean_db_tables(target_mode, db_path):
     if not os.path.exists(db_path):
@@ -159,6 +195,8 @@ def get_existing_research_modes():
 
     if os.path.exists(RESEARCH_DATA_DIR):
         for item in os.listdir(RESEARCH_DATA_DIR):
+            if item == "_shared":
+                continue
             p = os.path.join(RESEARCH_DATA_DIR, item)
             if os.path.isdir(p) and os.listdir(p):
                 existing.add(item)
@@ -216,7 +254,10 @@ def has_history_files():
 def has_logs():
     if not os.path.exists(LOGS_DIR):
         return False
-    return any(f.endswith('.log') for f in os.listdir(LOGS_DIR))
+    for _dirpath, _dirnames, filenames in os.walk(LOGS_DIR):
+        if any(f.lower().endswith(".log") for f in filenames):
+            return True
+    return False
 
 
 # ==============================================================================
@@ -250,12 +291,17 @@ def select_from_existing(title, existing_items):
 
 def run_research_cleanup():
     modes = get_existing_research_modes()
-    if not modes and not has_logs() and not os.path.exists(DB_DIR):
+    if (
+        not modes
+        and not has_logs()
+        and not os.path.exists(DB_DIR)
+        and not os.path.exists(RESEARCH_DATA_DIR)
+    ):
         print("\nResearch data is already empty.")
         return
 
     if not modes:
-        print("\nConfirm cleanup of logs and database cache? (y/n): ", end="")
+        print("\nConfirm cleanup of logs, shared references and database cache? (y/n): ", end="")
         if input().lower() == 'y':
             print()
             silent_delete(RESEARCH_DATA_DIR)
@@ -282,7 +328,7 @@ def run_research_cleanup():
             silent_delete(RESEARCH_DATA_DIR)
 
         clean_db_tables(target, DB_FILE)
-        clean_logs()
+        clean_logs(target)
 
 
 def run_catalog_cleanup():
@@ -479,7 +525,7 @@ def main():
 
         menu_options = {}
 
-        if research_modes or has_any_logs or os.path.exists(DB_DIR):
+        if research_modes or has_any_logs or os.path.exists(DB_DIR) or os.path.exists(RESEARCH_DATA_DIR):
             count_str = f" ({len(research_modes)} modes)" if research_modes else ""
             menu_options['r'] = f"Research Cleanup{count_str} (Data/DB/Logs)"
 

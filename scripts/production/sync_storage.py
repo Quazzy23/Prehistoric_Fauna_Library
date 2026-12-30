@@ -9,7 +9,6 @@ import logging
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.append(os.path.join(BASE_DIR, "scripts"))
 
-import config
 import internal_config
 from production import storage_transport
 
@@ -121,7 +120,7 @@ def split_catalog(catalog):
 
 
 def run(apply_changes):
-    mode = config.RESEARCH_MODE.upper()
+    mode = internal_config.ACTIVE_MODE.upper()
     logger.info("--- SCRIPT START: SYNC_STORAGE ---")
     logger.info(f"Mode: {mode} | Backend: {storage_transport.STORAGE_BACKEND} | Apply: {apply_changes}")
 
